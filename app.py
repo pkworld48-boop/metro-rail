@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 import io
 
 st.set_page_config(
-    page_title="Shiv Ansh Infra - TS Vertical Excavation & 5m Grid Engine",
+    page_title="Shiv Ansh Infra - TS Vertical Excavation & Spot Level Engine",
     page_icon="🚇",
     layout="wide"
 )
@@ -23,20 +23,20 @@ st.markdown("""
     .main-header {font-size: 26px; font-weight: 700; color: #1B365D; margin-bottom: 0px;}
     .sub-header {font-size: 14px; color: #555555; margin-bottom: 20px;}
     </style>
-    <div class="main-header">🚇 SHIV ANSH INFRA — TS Vertical Excavation & 5m Grid Engine</div>
-    <div class="sub-header">Total Station PNEZD Data (OGL vs. After-Cutting) • 90° Vertical Cut (Toe = 0.0m) • Auto 5m Cross-Sections & 3D TIN</div>
+    <div class="main-header">🚇 SHIV ANSH INFRA — TS Vertical Excavation & Spot Level Engine</div>
+    <div class="sub-header">Separate OGL & After-Cutting Spot Level Plans (PDF + DXF) • 90° Vertical Cut • Section-Wise Billing Qty Sheet</div>
 """, unsafe_allow_html=True)
 
-def load_pnezd(uploaded_file):
+def load_pnezd_full(uploaded_file):
+    """Point ID, Northing, Easting, Z, Code सभी कॉलम सुरक्षित रखता है"""
     df = pd.read_csv(uploaded_file, header=None, names=['Pt', 'N', 'E', 'Z', 'Code'])
     df = df[pd.to_numeric(df['N'], errors='coerce').notnull()].copy()
     df[['N', 'E', 'Z']] = df[['N', 'E', 'Z']].astype(float)
+    df['Pt'] = df['Pt'].fillna('').astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
     df['Code'] = df['Code'].fillna('').astype(str).str.strip().str.upper()
-    df = df.groupby(['E', 'N'], as_index=False)['Z'].mean()
     return df
 
 def get_grid_offsets(width, grid_step):
-    """केवल तय इंटरवल (जैसे 0.0, 5.0, 10.0, 15.0) और आखिरी कोने का ऑफसेट निकालता है"""
     offs = list(np.arange(0.0, width, grid_step))
     if len(offs) == 0 or abs(offs[-1] - width) > 0.05:
         offs.append(width)
@@ -44,6 +44,145 @@ def get_grid_offsets(width, grid_step):
         offs[-1] = width
     return np.array(offs)
 
+# --- 1. Spot Level Plan Drawing Generator (AutoCAD DXF) ---
+def generate_spot_level_dxf(raw_df, company_name, project_name, plan_title, chainage_step=10.0, text_scale=0.35):
+    doc = ezdxf.new(dxfversion='R2010')
+    msp = doc.modelspace()
+
+    doc.layers.add("OUTER_BOUNDARY", color=7)     # White
+    doc.layers.add("GRID_LINES", color=8)         # Gray dashed/light lines
+    doc.layers.add("POINT_MARKERS", color=3)      # Green '+' markers
+    doc.layers.add("POINT_IDS", color=4)          # Cyan Point Numbers
+    doc.layers.add("SPOT_RL_LEVELS", color=2)     # Yellow 3-decimal RL
+    doc.layers.add("CHAINAGE_LABELS", color=1)    # Red Bold Chainage/Northing
+    doc.layers.add("TITLE_BLOCK", color=7)        # White Frame
+
+    pts = raw_df[['E', 'N']].values
+    hull = MultiPoint(pts).convex_hull
+    min_e, min_n, max_e, max_n = hull.bounds
+
+    # 1. Outer Boundary Polygon
+    if hull.geom_type == 'Polygon':
+        b_coords = list(hull.exterior.coords)
+        msp.add_lwpolyline(b_coords, close=True, dxfattribs={'layer': 'OUTER_BOUNDARY', 'lineweight': 35})
+
+    # 2. Longitudinal Grid Lines & Bold Chainage/Northing Labels (जैसे 11060, 11070, 11080...)
+    n_start = np.ceil(min_n / chainage_step) * chainage_step
+    n_vals = np.arange(n_start, max_n + 0.01, chainage_step)
+    mid_e = (min_e + max_e) / 2.0
+
+    for nv in n_vals:
+        msp.add_line((min_e - 1.0, nv), (max_e + 1.0, nv), dxfattribs={'layer': 'GRID_LINES'})
+        msp.add_text(
+            f"{nv:.0f}",
+            dxfattribs={'height': text_scale * 1.8, 'layer': 'CHAINAGE_LABELS'}
+        ).set_placement((mid_e, nv + text_scale * 0.6), align=TextEntityAlignment.BOTTOM_CENTER)
+
+    # 3. Every Survey Point: Cross Marker + Point ID + 3-Decimal RL
+    arm = text_scale * 0.45
+    for _, row in raw_df.iterrows():
+        e_val, n_val, z_val, pt_id = row['E'], row['N'], row['Z'], row['Pt']
+
+        # '+' Cross Marker at exact (E, N)
+        msp.add_line((e_val - arm, n_val), (e_val + arm, n_val), dxfattribs={'layer': 'POINT_MARKERS'})
+        msp.add_line((e_val, n_val - arm), (e_val, n_val + arm), dxfattribs={'layer': 'POINT_MARKERS'})
+
+        # Point Number (छोटे अक्षरों में ऊपर दाईं ओर)
+        if pt_id:
+            msp.add_text(
+                pt_id,
+                dxfattribs={'height': text_scale * 0.65, 'layer': 'POINT_IDS'}
+            ).set_placement((e_val + arm * 1.2, n_val + arm * 0.4), align=TextEntityAlignment.BOTTOM_LEFT)
+
+        # Spot RL Level (3 दशमलव तक, जैसे 550.935)
+        msp.add_text(
+            f"{z_val:.3f}",
+            dxfattribs={'height': text_scale, 'layer': 'SPOT_RL_LEVELS'}
+        ).set_placement((e_val + arm * 1.2, n_val - arm * 0.3), align=TextEntityAlignment.TOP_LEFT)
+
+    # 4. Outer Drawing Sheet Border & Title Block
+    pad = 5.0
+    bx1, by1 = min_e - pad, min_n - pad - 4.0
+    bx2, by2 = max_e + pad, max_n + pad + 4.0
+    msp.add_lwpolyline([(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)], close=True, dxfattribs={'layer': 'TITLE_BLOCK'})
+    msp.add_line((bx1, by2 - 3.0), (bx2, by2 - 3.0), dxfattribs={'layer': 'TITLE_BLOCK'})
+
+    msp.add_text(
+        f"{company_name.upper()}  |  {project_name}  —  {plan_title}",
+        dxfattribs={'height': text_scale * 2.0, 'layer': 'TITLE_BLOCK'}
+    ).set_placement(((bx1 + bx2) / 2.0, by2 - 1.5), align=TextEntityAlignment.MIDDLE_CENTER)
+
+    stream = io.StringIO()
+    doc.write(stream)
+    return stream.getvalue().encode('utf-8')
+
+# --- 2. Spot Level Plan Drawing Generator (Print-Ready PDF) ---
+def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chainage_step=10.0):
+    buf = io.BytesIO()
+    pts = raw_df[['E', 'N']].values
+    hull = MultiPoint(pts).convex_hull
+    min_e, min_n, max_e, max_n = hull.bounds
+
+    span_e = max(max_e - min_e, 5.0)
+    span_n = max(max_n - min_n, 5.0)
+    # लंबाई ज़्यादा हो तो Portrait A3/A4, चौड़ाई ज़्यादा हो तो Landscape
+    if span_n >= span_e:
+        figsize = (8.27, 11.69)  # A4 Portrait
+    else:
+        figsize = (11.69, 8.27)  # A4 Landscape
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    if hull.geom_type == 'Polygon':
+        hx, hy = hull.exterior.xy
+        ax.plot(hx, hy, 'k-', linewidth=1.8, label='Survey Boundary')
+
+    # Chainage / Northing Reference Lines & Bold Labels
+    n_start = np.ceil(min_n / chainage_step) * chainage_step
+    n_vals = np.arange(n_start, max_n + 0.01, chainage_step)
+    mid_e = (min_e + max_e) / 2.0
+    for nv in n_vals:
+        ax.axhline(nv, color='gray', linestyle='-.', linewidth=0.6, alpha=0.6)
+        ax.text(
+            mid_e, nv, f" {nv:.0f} ", fontsize=8.5, fontweight='bold', color='#1B365D',
+            ha='center', va='bottom', bbox=dict(boxstyle='round,pad=0.1', facecolor='white', edgecolor='none', alpha=0.75)
+        )
+
+    # Plot Points + Point IDs + 3-Decimal RL
+    ax.plot(raw_df['E'], raw_df['N'], 'k+', markersize=4, markeredgewidth=0.8)
+
+    dx = span_e * 0.012
+    dy = span_n * 0.006
+    font_rl = 5.8 if len(raw_df) > 80 else 7.0
+    font_pt = 4.8 if len(raw_df) > 80 else 5.8
+
+    for _, row in raw_df.iterrows():
+        e_v, n_v, z_v, pt_id = row['E'], row['N'], row['Z'], row['Pt']
+        if pt_id:
+            ax.text(e_v + dx, n_v + dy, pt_id, fontsize=font_pt, color='#555555', ha='left', va='bottom')
+        ax.text(e_v + dx, n_v - dy, f"{z_v:.3f}", fontsize=font_rl, fontweight='bold', color='black', ha='left', va='top')
+
+    ax.set_xlim(min_e - span_e * 0.08, max_e + span_e * 0.14)
+    ax.set_ylim(min_n - span_n * 0.06, max_n + span_n * 0.06)
+    ax.set_aspect('equal')
+    ax.grid(True, linestyle=':', alpha=0.35)
+    ax.set_xlabel("Easting (m)", fontsize=8)
+    ax.set_ylabel("Northing (m)", fontsize=8)
+    ax.tick_params(labelsize=7)
+
+    ax.set_title(
+        f"{company_name.upper()} — {project_name}\n{plan_title} (Total Points: {len(raw_df)})",
+        fontsize=10.5, fontweight='bold', pad=10
+    )
+
+    plt.tight_layout()
+    with PdfPages(buf) as pdf:
+        pdf.savefig(fig, dpi=300)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.getvalue()
+
+# --- 3. Formatted Excel Quantity Sheet ---
 def generate_formatted_excel(sec_df, sections_list, company_name, project_name, axis_lbl, toe_offset, total_area, avg_depth, final_vol, grid_step):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
@@ -52,7 +191,6 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
         if "Sheet" in wb.sheetnames:
             del wb["Sheet"]
 
-        # Styles
         title_font = Font(name="Calibri", size=15, bold=True, color="FFFFFF")
         sub_font = Font(name="Calibri", size=11, bold=True, color="1B365D")
         meta_font = Font(name="Calibri", size=10, bold=False, color="222222")
@@ -70,7 +208,6 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
         grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
         tot_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thick_bottom)
 
-        # 1. Company & Project Header Block
         ws.merge_cells("A1:H1")
         ws["A1"] = company_name.upper()
         ws["A1"].font = title_font
@@ -94,7 +231,6 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
         ws["E3"].alignment = Alignment(horizontal="right")
         ws.row_dimensions[3].height = 19
 
-        # 2. Table Headers (Row 5)
         headers = [
             "S. No.",
             f"{axis_lbl} Station (m)",
@@ -114,7 +250,6 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             cell.border = grid_border
 
-        # 3. Section-Wise Data Rows
         curr_row = hdr_row + 1
         for idx, r in sec_df.iterrows():
             ws.row_dimensions[curr_row].height = 20
@@ -145,7 +280,6 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
                     c.number_format = "#,##0.000"
             curr_row += 1
 
-        # 4. Grand Total Row
         ws.row_dimensions[curr_row].height = 24
         ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=5)
         tot_lbl_cell = ws.cell(row=curr_row, column=1, value="GRAND TOTAL EXCAVATION QUANTITY")
@@ -172,19 +306,16 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
         cum_end_cell.number_format = "#,##0.000"
         cum_end_cell.alignment = Alignment(horizontal="right", vertical="center")
 
-        # 5. Summary & Sign-Off Footer
         sign_row = curr_row + 3
         ws.row_dimensions[sign_row].height = 20
         ws.cell(row=sign_row, column=1, value="Prepared By (Surveyor)").font = sub_font
         ws.cell(row=sign_row, column=4, value=f"Checked By ({company_name})").font = sub_font
         ws.cell(row=sign_row, column=7, value="Approved By (Client / PMC)").font = sub_font
 
-        # Auto Column Widths
         col_widths = [9, 18, 18, 16, 16, 20, 20, 22]
         for i, w in enumerate(col_widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
 
-        # 6. Second Sheet: Section-Wise Grid Levels (OGL, Cut RL, Depth)
         lvl_rows = []
         for sec in sections_list:
             st_val = sec['station']
@@ -210,6 +341,7 @@ def generate_formatted_excel(sec_df, sections_list, company_name, project_name, 
     buf.seek(0)
     return buf.getvalue()
 
+# --- 4. Cross-Sections PDF & DXF ---
 def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe_offset, grid_step):
     buf = io.BytesIO()
     with PdfPages(buf) as pdf:
@@ -459,6 +591,7 @@ with st.sidebar:
     project_name = st.text_input("Site / Metro Box Name", value="Metro Excavation Site")
     
     section_interval = st.number_input("Grid & Section Interval (m)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
+    chainage_step = st.number_input("Spot Plan Chainage Label Step (m)", min_value=5.0, max_value=100.0, value=10.0, step=5.0)
     slice_direction = st.radio(
         "Section Slicing Direction",
         ["Along Northing (Y-Axis Sections)", "Along Easting (X-Axis Sections)"],
@@ -476,8 +609,11 @@ with st.sidebar:
 # --- Main Processing ---
 if ogl_file and cut_file:
     try:
-        ogl_df = load_pnezd(ogl_file)
-        cut_df = load_pnezd(cut_file)
+        ogl_raw = load_pnezd_full(ogl_file)
+        cut_raw = load_pnezd_full(cut_file)
+
+        ogl_df = ogl_raw.groupby(['E', 'N'], as_index=False)['Z'].mean()
+        cut_df = cut_raw.groupby(['E', 'N'], as_index=False)['Z'].mean()
 
         if len(ogl_df) < 3 or len(cut_df) < 3:
             st.error("दोनों फाइलों में कम से कम 3 पॉइंट्स होना जरूरी है!")
@@ -600,13 +736,14 @@ if ogl_file and cut_file:
                 final_vol = float(sec_df["Section Volume (m³)"].sum()) if not sec_df.empty else 0.0
                 avg_depth = (final_vol / total_area) if total_area > 0 else 0.0
 
-                # --- Single Clean KPI Row (3 Cards Only) ---
+                # --- Single Clean KPI Row ---
                 k1, k2, k3 = st.columns(3)
                 k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
                 k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
                 k3.metric("Total Excavated Volume", f"{final_vol:,.3f} m³")
 
-                st.subheader("📥 One-Click Engineering Exports")
+                # --- Row 1: Billing & Cross-Section Exports ---
+                st.subheader("📥 1. Billing Qty Sheet & Cross-Section Drawings")
                 d1, d2, d3 = st.columns(3)
 
                 with d1:
@@ -639,11 +776,60 @@ if ogl_file and cut_file:
                         "application/dxf", use_container_width=True
                     )
 
-                tab1, tab2, tab3 = st.tabs(["📊 Section-Wise Quantity Sheet", "🗺️ 5m Grid Plan & Depth Map", "📈 Cross-Section Viewer"])
+                # --- Row 2: Separate Spot Level Plan Reports (OGL & After-Cutting) ---
+                st.subheader("🗺️ 2. Client Spot-Level Plan Reports (Separate OGL & After-Cutting)")
+                s1, s2, s3, s4 = st.columns(4)
+
+                with s1:
+                    ogl_spot_pdf = generate_spot_level_pdf(
+                        ogl_raw, company_name, project_name, "REPORT 1: PRE-WORK OGL SPOT LEVELS PLAN", chainage_step
+                    )
+                    st.download_button(
+                        "📄 1A. OGL Spot Plan (.PDF)", ogl_spot_pdf,
+                        f"{project_name.replace(' ', '_')}_1_OGL_Spot_Plan.pdf",
+                        "application/pdf", use_container_width=True
+                    )
+
+                with s2:
+                    ogl_spot_dxf = generate_spot_level_dxf(
+                        ogl_raw, company_name, project_name, "REPORT 1: PRE-WORK OGL SPOT LEVELS PLAN", chainage_step
+                    )
+                    st.download_button(
+                        "📐 1B. OGL Spot Plan (.DXF)", ogl_spot_dxf,
+                        f"{project_name.replace(' ', '_')}_1_OGL_Spot_Plan.dxf",
+                        "application/dxf", use_container_width=True
+                    )
+
+                with s3:
+                    cut_spot_pdf = generate_spot_level_pdf(
+                        cut_raw, company_name, project_name, "REPORT 2: POST-WORK AFTER-CUTTING SPOT LEVELS PLAN", chainage_step
+                    )
+                    st.download_button(
+                        "📄 2A. After-Cut Spot Plan (.PDF)", cut_spot_pdf,
+                        f"{project_name.replace(' ', '_')}_2_AfterCut_Spot_Plan.pdf",
+                        "application/pdf", use_container_width=True
+                    )
+
+                with s4:
+                    cut_spot_dxf = generate_spot_level_dxf(
+                        cut_raw, company_name, project_name, "REPORT 2: POST-WORK AFTER-CUTTING SPOT LEVELS PLAN", chainage_step
+                    )
+                    st.download_button(
+                        "📐 2B. After-Cut Spot Plan (.DXF)", cut_spot_dxf,
+                        f"{project_name.replace(' ', '_')}_2_AfterCut_Spot_Plan.dxf",
+                        "application/dxf", use_container_width=True
+                    )
+
+                # --- Preview Tabs ---
+                tab1, tab2, tab3, tab4 = st.tabs([
+                    "📊 Section-Wise Quantity Sheet",
+                    "🗺️ OGL vs. After-Cut Spot Plans",
+                    "🌡️ Depth Heatmap",
+                    "📈 Cross-Section Viewer"
+                ])
 
                 with tab1:
                     if not sec_df.empty:
-                        # स्क्रीन पर भी नीचे TOTAL रो के साथ दिखाएं
                         tot_display = pd.DataFrame([{
                             "S. No.": "TOTAL",
                             f"{axis_lbl} Station (m)": "-",
@@ -657,6 +843,29 @@ if ogl_file and cut_file:
                         st.dataframe(pd.concat([sec_df, tot_display], ignore_index=True), use_container_width=True, hide_index=True)
 
                 with tab2:
+                    fig_sp, (ax_o, ax_c) = plt.subplots(1, 2, figsize=(13, 5.5))
+                    ax_o.plot(ogl_raw['E'], ogl_raw['N'], 'r+', markersize=5)
+                    for _, r in ogl_raw.iterrows():
+                        ax_o.text(r['E'] + 0.2, r['N'], f"{r['Z']:.3f}", fontsize=6.5, color='darkred')
+                    ax_o.set_title("Report 1: OGL Spot Levels Plan")
+                    ax_o.set_xlabel("Easting (m)")
+                    ax_o.set_ylabel("Northing (m)")
+                    ax_o.set_aspect('equal')
+                    ax_o.grid(True, linestyle=':', alpha=0.5)
+
+                    ax_c.plot(cut_raw['E'], cut_raw['N'], 'b+', markersize=5)
+                    for _, r in cut_raw.iterrows():
+                        ax_c.text(r['E'] + 0.2, r['N'], f"{r['Z']:.3f}", fontsize=6.5, color='darkblue')
+                    ax_c.set_title("Report 2: After-Cutting Spot Levels Plan")
+                    ax_c.set_xlabel("Easting (m)")
+                    ax_c.set_ylabel("Northing (m)")
+                    ax_c.set_aspect('equal')
+                    ax_c.grid(True, linestyle=':', alpha=0.5)
+
+                    plt.tight_layout()
+                    st.pyplot(fig_sp)
+
+                with tab3:
                     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2))
                     ax1.plot(pts_ogl[:, 0], pts_ogl[:, 1], 'r^', markersize=4, label='OGL Points')
                     ax1.plot(pts_cut[:, 0], pts_cut[:, 1], 'bo', markersize=4, label='After-Cut Points')
@@ -679,7 +888,7 @@ if ogl_file and cut_file:
                     plt.tight_layout()
                     st.pyplot(fig)
 
-                with tab3:
+                with tab4:
                     if sections_list:
                         sel_st = st.selectbox(f"Select {axis_lbl} Station (m)", [s['station'] for s in sections_list])
                         sec = next(s for s in sections_list if s['station'] == sel_st)
