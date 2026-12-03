@@ -112,6 +112,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
     doc.layers.add("AFTER_CUT_3D_TIN", color=3)    # Green
     doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
     doc.layers.add("SECTION_TABLE", color=8)       # Gray
+    doc.layers.add("SECTION_OUTER_BOX", color=7)   # White Outer Frame
     doc.layers.add("TEXT_LABELS", color=2)         # Yellow
     doc.layers.add("LEVEL_VALUES", color=7)        # White
 
@@ -145,12 +146,12 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections with Clean Level Table (Table Lines Closed at Datum 'by')
+    # 3. 2D Cross-Sections with Level Table + Outer Frame Box
     base_x_start = ogl_df['E'].max() + 30.0
     base_y_start = ogl_df['N'].max()
     cols = 2
-    x_spacing = 60.0
-    y_spacing = 34.0
+    x_spacing = 62.0
+    y_spacing = 36.0
 
     for idx, sec in enumerate(sections_list):
         r_idx, c_idx = idx // cols, idx % cols
@@ -159,9 +160,11 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
 
         dist_arr, ogl_arr, cut_arr = sec['dist'], sec['ogl'], sec['cut']
         width = dist_arr[-1]
-        datum = np.floor(min(np.nanmin(ogl_arr), np.nanmin(cut_arr)) - 1.0)
+        max_rl = max(np.nanmax(ogl_arr), np.nanmax(cut_arr))
+        min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
+        datum = np.floor(min_rl - 1.0)
 
-        # Profile Polylines + Left/Right Vertical Cut Walls ONLY
+        # Profile Polylines + Left/Right Vertical Cut Walls
         o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
         c_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, cut_arr)]
         msp.add_lwpolyline(o_pts, dxfattribs={'layer': 'OGL_3D_TIN'})
@@ -169,7 +172,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
-        # 4-Row Level Band Table (Closed strictly at top line 'by')
+        # 4-Row Level Band Table
         label_col_w = 3.8
         row_h = 2.2
         num_rows = 4
@@ -205,7 +208,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dep_val = max(o_val - c_val, 0.0)
             x_pos = bx + d_val
 
-            # Vertical table column line strictly inside the table (from 'by' to 'table_bottom')
             msp.add_line((x_pos, by), (x_pos, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
             if abs(d_val - width) < 0.05:
@@ -221,11 +223,36 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                     dxfattribs={'height': 0.26, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
                 ).set_placement((txt_x, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # Section Title below Table
+        # --- Outer Frame Box & Footer Title Bar ---
+        pad_x = 2.2
+        pad_top = 2.2
+        title_strip_h = 1.6
+
+        box_x1 = x_left - pad_x
+        box_x2 = x_right + pad_x
+        box_y_top = by + (max_rl - datum) + pad_top
+        box_y_title_div = table_bottom - 0.4
+        box_y_bot = box_y_title_div - title_strip_h
+
+        # Closed Outer Frame Polyline
+        outer_pts = [
+            (box_x1, box_y_bot),
+            (box_x2, box_y_bot),
+            (box_x2, box_y_top),
+            (box_x1, box_y_top)
+        ]
+        msp.add_lwpolyline(outer_pts, close=True, dxfattribs={'layer': 'SECTION_OUTER_BOX'})
+
+        # Title Divider Line
+        msp.add_line((box_x1, box_y_title_div), (box_x2, box_y_title_div), dxfattribs={'layer': 'SECTION_OUTER_BOX'})
+
+        # Centered Title Text inside Footer Strip
+        title_y_mid = (box_y_title_div + box_y_bot) / 2.0
+        title_x_mid = (box_x1 + box_x2) / 2.0
         msp.add_text(
-            f"SEC: {sec['station']:.2f}m | DATUM: {datum:.2f}m | CUT AREA: {sec['area']:.3f} m2",
-            dxfattribs={'height': 0.45, 'layer': 'TEXT_LABELS'}
-        ).set_placement((x_left, table_bottom - 1.1))
+            f"SEC: {sec['station']:.2f}m  |  DATUM: {datum:.2f}m  |  CUT AREA: {sec['area']:.3f} m2",
+            dxfattribs={'height': 0.42, 'layer': 'TEXT_LABELS'}
+        ).set_placement((title_x_mid, title_y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
     # Main Title placed neatly above the 3D Plan on the left
     msp.add_text(
