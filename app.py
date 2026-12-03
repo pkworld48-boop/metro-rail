@@ -4,7 +4,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from scipy.spatial import Delaunay
-from scipy.interpolate import LinearNDInterpolator
+from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 from shapely.geometry import MultiPoint, LineString
 import ezdxf
 from ezdxf.enums import TextEntityAlignment
@@ -24,17 +24,72 @@ st.markdown("""
     .sub-header {font-size: 14px; color: #555555; margin-bottom: 20px;}
     </style>
     <div class="main-header">🚇 SHIV ANSH INFRA — TS Vertical Excavation & Spot Level Engine</div>
-    <div class="sub-header">Separate OGL & After-Cutting Spot Level Plans (PDF + DXF) • 90° Vertical Cut • Section-Wise Billing Qty Sheet</div>
+    <div class="sub-header">Same-Coordinate or Extra-Width OGL vs. After-Cutting • 90° Vertical Cut • Section-Wise Billing Qty Sheet</div>
 """, unsafe_allow_html=True)
 
+# --- Sample Template Data (P, N, E, Z, Code) ---
+SAMPLE_OGL_CSV = """1,1000.000,2000.000,100.500,OGL
+2,1000.000,2005.000,100.500,OGL
+3,1000.000,2010.000,100.240,OGL
+4,1000.000,2015.000,100.580,OGL
+5,1000.000,2020.000,100.350,OGL
+6,1005.000,2000.000,100.250,OGL
+7,1005.000,2005.000,100.150,OGL
+8,1005.000,2010.000,100.114,OGL
+9,1005.000,2015.000,100.120,OGL
+10,1005.000,2020.000,100.160,OGL
+11,1010.000,2000.000,100.160,OGL
+12,1010.000,2005.000,100.110,OGL
+13,1010.000,2010.000,100.120,OGL
+14,1010.000,2015.000,100.110,OGL
+15,1010.000,2020.000,100.100,OGL
+16,1015.000,2000.000,100.500,OGL
+17,1015.000,2005.000,100.160,OGL
+18,1015.000,2010.000,100.130,OGL
+19,1015.000,2015.000,100.170,OGL
+20,1015.000,2020.000,100.180,OGL
+"""
+
+SAMPLE_CUT_CSV = """101,1002.500,2002.500,97.500,CUT
+102,1002.500,2007.500,95.190,CUT
+103,1002.500,2012.500,98.000,CUT
+104,1002.500,2017.500,96.180,CUT
+105,1007.500,2002.500,96.500,CUT
+106,1007.500,2007.500,96.190,CUT
+107,1007.500,2012.500,96.130,CUT
+108,1007.500,2017.500,97.500,CUT
+109,1012.500,2002.500,97.500,CUT
+110,1012.500,2007.500,97.500,CUT
+111,1012.500,2012.500,97.500,CUT
+112,1012.500,2017.500,97.500,CUT
+"""
+
 def load_pnezd_full(uploaded_file):
-    """Point ID, Northing, Easting, Z, Code सभी कॉलम सुरक्षित रखता है"""
     df = pd.read_csv(uploaded_file, header=None, names=['Pt', 'N', 'E', 'Z', 'Code'])
     df = df[pd.to_numeric(df['N'], errors='coerce').notnull()].copy()
     df[['N', 'E', 'Z']] = df[['N', 'E', 'Z']].astype(float)
     df['Pt'] = df['Pt'].fillna('').astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
     df['Code'] = df['Code'].fillna('').astype(str).str.strip().str.upper()
     return df
+
+def build_safe_interpolator(pts_xy, z_vals):
+    """Exact boundary और same-coordinate पॉइंट्स पर NaN से बचाने के लिए Linear + Edge Nearest Fallback"""
+    tri = Delaunay(pts_xy)
+    lin_interp = LinearNDInterpolator(tri, z_vals)
+    near_interp = NearestNDInterpolator(pts_xy, z_vals)
+
+    def safe_eval(x, y):
+        res = lin_interp(x, y)
+        if np.isscalar(res):
+            return float(near_interp(x, y)) if np.isnan(res) else float(res)
+        nan_mask = np.isnan(res)
+        if np.any(nan_mask):
+            x_arr = np.asarray(x)
+            y_arr = np.asarray(y)
+            res[nan_mask] = near_interp(x_arr[nan_mask], y_arr[nan_mask])
+        return res
+
+    return tri, safe_eval
 
 def get_grid_offsets(width, grid_step):
     offs = list(np.arange(0.0, width, grid_step))
@@ -44,72 +99,83 @@ def get_grid_offsets(width, grid_step):
         offs[-1] = width
     return np.array(offs)
 
+def get_chainage_stations(raw_df, chainage_step):
+    min_n = float(raw_df['N'].min())
+    max_n = float(raw_df['N'].max())
+    unique_n = sorted(raw_df['N'].round(2).unique())
+    if len(unique_n) >= 2 and abs((unique_n[1] - unique_n[0]) - chainage_step) < 0.05:
+        n_start = unique_n[0]
+    else:
+        n_start = np.floor(min_n / chainage_step) * chainage_step
+        if n_start < min_n - 0.05:
+            n_start += chainage_step
+    vals = list(np.arange(n_start, max_n + 0.05, chainage_step))
+    return vals
+
 # --- 1. Spot Level Plan Drawing Generator (AutoCAD DXF) ---
-def generate_spot_level_dxf(raw_df, company_name, project_name, plan_title, chainage_step=10.0, text_scale=0.35):
+def generate_spot_level_dxf(raw_df, company_name, project_name, plan_title, chainage_step=5.0, text_scale=0.35):
     doc = ezdxf.new(dxfversion='R2010')
     msp = doc.modelspace()
 
-    doc.layers.add("OUTER_BOUNDARY", color=7)     # White
-    doc.layers.add("GRID_LINES", color=8)         # Gray dashed/light lines
-    doc.layers.add("POINT_MARKERS", color=3)      # Green '+' markers
-    doc.layers.add("POINT_IDS", color=4)          # Cyan Point Numbers
-    doc.layers.add("SPOT_RL_LEVELS", color=2)     # Yellow 3-decimal RL
-    doc.layers.add("CHAINAGE_LABELS", color=1)    # Red Bold Chainage/Northing
-    doc.layers.add("TITLE_BLOCK", color=7)        # White Frame
+    doc.layers.add("OUTER_BOUNDARY", color=7)
+    doc.layers.add("GRID_LINES", color=8)
+    doc.layers.add("POINT_MARKERS", color=3)
+    doc.layers.add("POINT_IDS", color=4)
+    doc.layers.add("SPOT_RL_LEVELS", color=2)
+    doc.layers.add("CHAINAGE_LABELS", color=1)
+    doc.layers.add("TITLE_BLOCK", color=7)
 
     pts = raw_df[['E', 'N']].values
     hull = MultiPoint(pts).convex_hull
     min_e, min_n, max_e, max_n = hull.bounds
 
-    # 1. Outer Boundary Polygon
     if hull.geom_type == 'Polygon':
         b_coords = list(hull.exterior.coords)
         msp.add_lwpolyline(b_coords, close=True, dxfattribs={'layer': 'OUTER_BOUNDARY', 'lineweight': 35})
 
-    # 2. Longitudinal Grid Lines & Bold Chainage/Northing Labels (जैसे 11060, 11070, 11080...)
-    n_start = np.ceil(min_n / chainage_step) * chainage_step
-    n_vals = np.arange(n_start, max_n + 0.01, chainage_step)
+    n_vals = get_chainage_stations(raw_df, chainage_step)
     mid_e = (min_e + max_e) / 2.0
 
     for nv in n_vals:
-        msp.add_line((min_e - 1.0, nv), (max_e + 1.0, nv), dxfattribs={'layer': 'GRID_LINES'})
+        msp.add_line((min_e - 1.5, nv), (max_e + 1.5, nv), dxfattribs={'layer': 'GRID_LINES'})
+        lbl_txt = f"{nv:.0f}" if abs(nv - round(nv)) < 0.01 else f"{nv:.2f}"
         msp.add_text(
-            f"{nv:.0f}",
-            dxfattribs={'height': text_scale * 1.8, 'layer': 'CHAINAGE_LABELS'}
-        ).set_placement((mid_e, nv + text_scale * 0.6), align=TextEntityAlignment.BOTTOM_CENTER)
+            lbl_txt,
+            dxfattribs={'height': text_scale * 1.6, 'layer': 'CHAINAGE_LABELS'}
+        ).set_placement((mid_e, nv + text_scale * 0.5), align=TextEntityAlignment.BOTTOM_CENTER)
 
-    # 3. Every Survey Point: Cross Marker + Point ID + 3-Decimal RL
     arm = text_scale * 0.45
     for _, row in raw_df.iterrows():
         e_val, n_val, z_val, pt_id = row['E'], row['N'], row['Z'], row['Pt']
 
-        # '+' Cross Marker at exact (E, N)
         msp.add_line((e_val - arm, n_val), (e_val + arm, n_val), dxfattribs={'layer': 'POINT_MARKERS'})
         msp.add_line((e_val, n_val - arm), (e_val, n_val + arm), dxfattribs={'layer': 'POINT_MARKERS'})
 
-        # Point Number (छोटे अक्षरों में ऊपर दाईं ओर)
         if pt_id:
             msp.add_text(
                 pt_id,
                 dxfattribs={'height': text_scale * 0.65, 'layer': 'POINT_IDS'}
             ).set_placement((e_val + arm * 1.2, n_val + arm * 0.4), align=TextEntityAlignment.BOTTOM_LEFT)
 
-        # Spot RL Level (3 दशमलव तक, जैसे 550.935)
         msp.add_text(
             f"{z_val:.3f}",
             dxfattribs={'height': text_scale, 'layer': 'SPOT_RL_LEVELS'}
         ).set_placement((e_val + arm * 1.2, n_val - arm * 0.3), align=TextEntityAlignment.TOP_LEFT)
 
-    # 4. Outer Drawing Sheet Border & Title Block
-    pad = 5.0
-    bx1, by1 = min_e - pad, min_n - pad - 4.0
-    bx2, by2 = max_e + pad, max_n + pad + 4.0
+    pad_x = 8.0
+    pad_y = 5.0
+    bx1, by1 = min_e - pad_x, min_n - pad_y - 3.0
+    bx2, by2 = max_e + pad_x, max_n + pad_y + 4.0
+    box_w = bx2 - bx1
+
     msp.add_lwpolyline([(bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2)], close=True, dxfattribs={'layer': 'TITLE_BLOCK'})
     msp.add_line((bx1, by2 - 3.0), (bx2, by2 - 3.0), dxfattribs={'layer': 'TITLE_BLOCK'})
 
+    header_str = f"{company_name.upper()} | {project_name} - {plan_title}"
+    title_h = min(text_scale * 1.6, (box_w * 0.85) / max(len(header_str) * 0.65, 1))
     msp.add_text(
-        f"{company_name.upper()}  |  {project_name}  —  {plan_title}",
-        dxfattribs={'height': text_scale * 2.0, 'layer': 'TITLE_BLOCK'}
+        header_str,
+        dxfattribs={'height': title_h, 'layer': 'TITLE_BLOCK'}
     ).set_placement(((bx1 + bx2) / 2.0, by2 - 1.5), align=TextEntityAlignment.MIDDLE_CENTER)
 
     stream = io.StringIO()
@@ -117,7 +183,7 @@ def generate_spot_level_dxf(raw_df, company_name, project_name, plan_title, chai
     return stream.getvalue().encode('utf-8')
 
 # --- 2. Spot Level Plan Drawing Generator (Print-Ready PDF) ---
-def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chainage_step=10.0):
+def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chainage_step=5.0):
     buf = io.BytesIO()
     pts = raw_df[['E', 'N']].values
     hull = MultiPoint(pts).convex_hull
@@ -125,11 +191,7 @@ def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chai
 
     span_e = max(max_e - min_e, 5.0)
     span_n = max(max_n - min_n, 5.0)
-    # लंबाई ज़्यादा हो तो Portrait A3/A4, चौड़ाई ज़्यादा हो तो Landscape
-    if span_n >= span_e:
-        figsize = (8.27, 11.69)  # A4 Portrait
-    else:
-        figsize = (11.69, 8.27)  # A4 Landscape
+    figsize = (8.27, 11.69) if span_n >= span_e else (11.69, 8.27)
 
     fig, ax = plt.subplots(figsize=figsize)
 
@@ -137,18 +199,16 @@ def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chai
         hx, hy = hull.exterior.xy
         ax.plot(hx, hy, 'k-', linewidth=1.8, label='Survey Boundary')
 
-    # Chainage / Northing Reference Lines & Bold Labels
-    n_start = np.ceil(min_n / chainage_step) * chainage_step
-    n_vals = np.arange(n_start, max_n + 0.01, chainage_step)
+    n_vals = get_chainage_stations(raw_df, chainage_step)
     mid_e = (min_e + max_e) / 2.0
     for nv in n_vals:
         ax.axhline(nv, color='gray', linestyle='-.', linewidth=0.6, alpha=0.6)
+        lbl_txt = f" {nv:.0f} " if abs(nv - round(nv)) < 0.01 else f" {nv:.2f} "
         ax.text(
-            mid_e, nv, f" {nv:.0f} ", fontsize=8.5, fontweight='bold', color='#1B365D',
-            ha='center', va='bottom', bbox=dict(boxstyle='round,pad=0.1', facecolor='white', edgecolor='none', alpha=0.75)
+            mid_e, nv, lbl_txt, fontsize=8.5, fontweight='bold', color='#1B365D',
+            ha='center', va='bottom', bbox=dict(boxstyle='round,pad=0.1', facecolor='white', edgecolor='none', alpha=0.8)
         )
 
-    # Plot Points + Point IDs + 3-Decimal RL
     ax.plot(raw_df['E'], raw_df['N'], 'k+', markersize=4, markeredgewidth=0.8)
 
     dx = span_e * 0.012
@@ -171,7 +231,7 @@ def generate_spot_level_pdf(raw_df, company_name, project_name, plan_title, chai
     ax.tick_params(labelsize=7)
 
     ax.set_title(
-        f"{company_name.upper()} — {project_name}\n{plan_title} (Total Points: {len(raw_df)})",
+        f"{company_name.upper()} — {project_name}\n{plan_title} (Total Points: {len(raw_df)} | Interval: {chainage_step:.0f}m)",
         fontsize=10.5, fontweight='bold', pad=10
     )
 
@@ -425,7 +485,7 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
     buf.seek(0)
     return buf.getvalue()
 
-def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list, company_name, project_name, grid_step):
+def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, eval_ogl, eval_cut, sections_list, company_name, project_name, grid_step):
     doc = ezdxf.new(dxfversion='R2010')
     msp = doc.modelspace()
 
@@ -452,14 +512,12 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dxfattribs={'layer': 'AFTER_CUT_3D_TIN'}
         )
 
-    interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
-    interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
     coords = list(pit_poly.exterior.coords)
     for i in range(len(coords) - 1):
         x1, y1 = coords[i]
         x2, y2 = coords[i + 1]
-        z1b, z2b = float(interp_cut(x1, y1)), float(interp_cut(x2, y2))
-        z1t, z2t = float(interp_ogl(x1, y1)), float(interp_ogl(x2, y2))
+        z1b, z2b = float(eval_cut(x1, y1)), float(eval_cut(x2, y2))
+        z1t, z2t = float(eval_ogl(x1, y1)), float(eval_ogl(x2, y2))
         if not any(np.isnan([z1b, z2b, z1t, z2t])):
             msp.add_3dface(
                 [(x1, y1, z1b), (x2, y2, z2b), (x2, y2, z2t), (x1, y1, z1t)],
@@ -591,7 +649,7 @@ with st.sidebar:
     project_name = st.text_input("Site / Metro Box Name", value="Metro Excavation Site")
     
     section_interval = st.number_input("Grid & Section Interval (m)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
-    chainage_step = st.number_input("Spot Plan Chainage Label Step (m)", min_value=5.0, max_value=100.0, value=10.0, step=5.0)
+    chainage_step = st.number_input("Spot Plan Chainage Label Step (m)", min_value=1.0, max_value=100.0, value=5.0, step=1.0)
     slice_direction = st.radio(
         "Section Slicing Direction",
         ["Along Northing (Y-Axis Sections)", "Along Easting (X-Axis Sections)"],
@@ -601,6 +659,28 @@ with st.sidebar:
         "Side Toe / Slope Buffer (m)", min_value=0.0, max_value=10.0, value=0.0, step=0.1,
         help="0.00 m = खड़ी कटिंग (Bottom का आखिरी पॉइंट ही Top का एंडपॉइंट होगा)।"
     )
+
+    st.divider()
+    st.subheader("📥 Download Data Templates")
+    t1, t2 = st.columns(2)
+    with t1:
+        st.download_button(
+            "📄 OGL Template",
+            SAMPLE_OGL_CSV.encode('utf-8'),
+            file_name="Template_OGL_PNEZD.csv",
+            mime="text/csv",
+            use_container_width=True,
+            help="PNEZD (Point, Northing, Easting, RL, Code) सैंपल फॉर्मेट डाउनलोड करें"
+        )
+    with t2:
+        st.download_button(
+            "📄 Cut Template",
+            SAMPLE_CUT_CSV.encode('utf-8'),
+            file_name="Template_AfterCut_PNEZD.csv",
+            mime="text/csv",
+            use_container_width=True,
+            help="After-Cutting का सैंपल फॉर्मेट डाउनलोड करें"
+        )
 
     st.divider()
     ogl_file = st.file_uploader("1️⃣ Upload Single OGL File (PNEZD)", type=['csv', 'txt'])
@@ -621,19 +701,16 @@ if ogl_file and cut_file:
             pts_ogl = ogl_df[['E', 'N']].values
             pts_cut = cut_df[['E', 'N']].values
 
-            tri_ogl = Delaunay(pts_ogl)
-            tri_cut = Delaunay(pts_cut)
-
-            interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
-            interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
+            tri_ogl, eval_ogl = build_safe_interpolator(pts_ogl, ogl_df['Z'].values)
+            tri_cut, eval_cut = build_safe_interpolator(pts_cut, cut_df['Z'].values)
 
             cut_hull = MultiPoint(pts_cut).convex_hull
             excav_poly = cut_hull.buffer(toe_offset) if toe_offset > 0 else cut_hull
-            ogl_hull = MultiPoint(pts_ogl).convex_hull
-            valid_poly = excav_poly.intersection(ogl_hull)
+            ogl_hull_tol = MultiPoint(pts_ogl).convex_hull.buffer(1e-4)
+            valid_poly = excav_poly.intersection(ogl_hull_tol)
 
             if valid_poly.is_empty or valid_poly.area <= 0:
-                st.warning("OGL फाइल के पॉइंट्स After-Cutting एरिया को पूरी तरह कवर नहीं कर रहे हैं!")
+                st.warning("OGL और After-Cutting फाइलों के कोऑर्डिनेट्स (Easting/Northing) आपस में मैच नहीं हो रहे हैं!")
             else:
                 sub_step = 0.10
                 min_x, min_y, max_x, max_y = valid_poly.bounds
@@ -641,10 +718,9 @@ if ogl_file and cut_file:
                 gy = np.arange(min_y, max_y + sub_step/2, sub_step)
                 GX, GY = np.meshgrid(gx, gy)
 
-                Z_top = interp_ogl(GX, GY)
-                Z_bot = interp_cut(GX, GY)
-                valid_mask = (~np.isnan(Z_top)) & (~np.isnan(Z_bot))
-                depth = np.where(valid_mask, Z_top - Z_bot, 0.0)
+                Z_top = eval_ogl(GX, GY)
+                Z_bot = eval_cut(GX, GY)
+                depth = np.maximum(Z_top - Z_bot, 0.0)
                 cut_mask = depth > 0
 
                 total_area = float(valid_poly.area)
@@ -692,16 +768,10 @@ if ogl_file and cut_file:
                     xs = np.array([p.x for p in sample_pts])
                     ys = np.array([p.y for p in sample_pts])
 
-                    o_z = interp_ogl(xs, ys)
-                    c_z = interp_cut(xs, ys)
-                    ok = (~np.isnan(o_z)) & (~np.isnan(c_z))
+                    o_clean = eval_ogl(xs, ys)
+                    c_clean = eval_cut(xs, ys)
+                    d_clean = dists - dists[0]
 
-                    if np.sum(ok) < 2:
-                        continue
-
-                    d_clean = dists[ok] - dists[ok][0]
-                    o_clean = o_z[ok]
-                    c_clean = c_z[ok]
                     diff_clean = np.maximum(o_clean - c_clean, 0.0)
                     sec_area = float(np.trapezoid(diff_clean, d_clean))
 
@@ -736,13 +806,11 @@ if ogl_file and cut_file:
                 final_vol = float(sec_df["Section Volume (m³)"].sum()) if not sec_df.empty else 0.0
                 avg_depth = (final_vol / total_area) if total_area > 0 else 0.0
 
-                # --- Single Clean KPI Row ---
                 k1, k2, k3 = st.columns(3)
                 k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
                 k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
                 k3.metric("Total Excavated Volume", f"{final_vol:,.3f} m³")
 
-                # --- Row 1: Billing & Cross-Section Exports ---
                 st.subheader("📥 1. Billing Qty Sheet & Cross-Section Drawings")
                 d1, d2, d3 = st.columns(3)
 
@@ -769,14 +837,13 @@ if ogl_file and cut_file:
                         )
 
                 with d3:
-                    dxf_bytes = generate_grid_dxf(ogl_df, cut_df, valid_poly, tri_ogl, tri_cut, sections_list, company_name, project_name, section_interval)
+                    dxf_bytes = generate_grid_dxf(ogl_df, cut_df, valid_poly, tri_ogl, tri_cut, eval_ogl, eval_cut, sections_list, company_name, project_name, section_interval)
                     st.download_button(
                         "📐 Download 3D TIN + Sections (.DXF)", dxf_bytes,
                         f"{project_name.replace(' ', '_')}_3D_Sections.dxf",
                         "application/dxf", use_container_width=True
                     )
 
-                # --- Row 2: Separate Spot Level Plan Reports (OGL & After-Cutting) ---
                 st.subheader("🗺️ 2. Client Spot-Level Plan Reports (Separate OGL & After-Cutting)")
                 s1, s2, s3, s4 = st.columns(4)
 
@@ -820,7 +887,6 @@ if ogl_file and cut_file:
                         "application/dxf", use_container_width=True
                     )
 
-                # --- Preview Tabs ---
                 tab1, tab2, tab3, tab4 = st.tabs([
                     "📊 Section-Wise Quantity Sheet",
                     "🗺️ OGL vs. After-Cut Spot Plans",
@@ -916,4 +982,10 @@ if ogl_file and cut_file:
     except Exception as e:
         st.error(f"Error: {e}")
 else:
-    st.info("👈 बाईं ओर से एक OGL की फाइल और एक After-Cutting की फाइल (PNEZD) अपलोड करें।")
+    st.info("👈 बाईं ओर से एक OGL की फाइल और एक After-Cutting की फाइल (PNEZD) अपलोड करें, या ऊपर से **OGL Template / Cut Template** डाउनलोड करके फॉर्मेट देखें।")
+    with st.expander("📋 Required CSV / TXT Format (PNEZD — बिना हेडर के 5 कॉलम)", expanded=True):
+        st.markdown("""
+        | Column 1 (`Pt`) | Column 2 (`Northing`) | Column 3 (`Easting`) | Column 4 (`RL / Z`) | Column 5 (`Code`) |
+        | :--- | :--- | :--- | :--- | :--- |
+        | `1` | `1000.000` | `2000.000` | `100.500` | `OGL` या `CUT` |
+        """)
