@@ -66,14 +66,15 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 station = sec['station']
                 width = dist_arr[-1]
 
-                # केवल तय ग्रिड इंटरवल (0.0, 5.0, 10.0, 15.0) पर लेवल्स निकालें
                 grid_offs = get_grid_offsets(width, grid_step)
                 grid_ogl = np.interp(grid_offs, dist_arr, ogl_arr)
                 grid_cut = np.interp(grid_offs, dist_arr, cut_arr)
                 grid_depth = np.maximum(grid_ogl - grid_cut, 0.0)
 
                 min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
+                max_rl = max(np.nanmax(ogl_arr), np.nanmax(cut_arr))
                 datum = np.floor(min_rl - 1.0)
+                top_tick = np.ceil(max_rl * 2.0) / 2.0
 
                 # बाएं और दाएं किनारे पर 90° खड़ी दीवार
                 ax.plot([dist_arr[0], dist_arr[0]], [ogl_arr[0], cut_arr[0]], 'b-', linewidth=1.6)
@@ -92,15 +93,19 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                     label=f'Excavated Area: {area:.2f} m²'
                 )
 
-                ax.set_ylim(bottom=datum)
-                ax.set_yticks(np.arange(datum, np.ceil(np.nanmax(ogl_arr)) + 0.5, 0.5))
+                # ऊपर और दाईं ओर की काली बॉर्डर लाइन हटाएं ताकि लाल OGL लाइन बिल्कुल खुली दिखे
+                ax.spines['top'].set_visible(False)
+                ax.spines['right'].set_visible(False)
+
+                ax.set_ylim(bottom=datum, top=top_tick + 0.8)
+                ax.set_yticks(np.arange(datum, top_tick + 0.01, 0.5))
                 ax.set_title(
                     f"{axis_label}: {station:.2f} m  |  Datum: {datum:.2f} m  |  Cut Area: {area:.3f} m²",
-                    fontsize=9.5, fontweight='bold'
+                    fontsize=9.5, fontweight='bold', pad=10
                 )
                 ax.set_ylabel("RL (m)", fontsize=8)
                 ax.grid(True, linestyle=':', alpha=0.5)
-                ax.legend(loc='upper right', fontsize=8, ncol=3)
+                ax.legend(loc='upper right', fontsize=8, ncol=3, framealpha=0.9)
 
                 # नीचे Level Table में सिर्फ़ 5m ग्रिड ऑफसेट्स (0.0, 5.0, 10.0, 15.0)
                 d_lbl = [f"{d:.2f}" for d in grid_offs]
@@ -118,7 +123,7 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 ax.set_xticks([])
 
             plt.tight_layout(rect=[0.04, 0.05, 0.98, 0.95])
-            plt.subplots_adjust(hspace=0.60)
+            plt.subplots_adjust(hspace=0.62)
             pdf.savefig(fig)
             plt.close(fig)
     buf.seek(0)
@@ -511,6 +516,8 @@ if ogl_file and cut_file:
                         g_cut = np.interp(g_offs, sec['dist'], sec['cut'])
 
                         fig2, ax3 = plt.subplots(figsize=(10, 4.2))
+                        ax3.spines['top'].set_visible(False)
+                        ax3.spines['right'].set_visible(False)
                         ax3.plot([sec['dist'][0], sec['dist'][0]], [sec['ogl'][0], sec['cut'][0]], 'b-', linewidth=1.8)
                         ax3.plot([sec['dist'][-1], sec['dist'][-1]], [sec['ogl'][-1], sec['cut'][-1]], 'b-', linewidth=1.8)
                         ax3.plot(sec['dist'], sec['ogl'], 'r-', linewidth=1.5)
