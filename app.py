@@ -1,0 +1,413 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from scipy.spatial import Delaunay
+from scipy.interpolate import LinearNDInterpolator
+from shapely.geometry import MultiPoint, LineString
+import ezdxf
+import io
+
+st.set_page_config(
+    page_title="Shiv Ansh Infra - TS Vertical Excavation & 5m Grid Engine",
+    page_icon="🚇",
+    layout="wide"
+)
+
+# क्लीन हेडर स्टाइल
+st.markdown("""
+    <style>
+    .main-header {font-size: 26px; font-weight: 700; color: #1B365D; margin-bottom: 0px;}
+    .sub-header {font-size: 14px; color: #555555; margin-bottom: 20px;}
+    </style>
+    <div class="main-header">🚇 SHIV ANSH INFRA — TS Vertical Excavation & 5m Grid Engine</div>
+    <div class="sub-header">Total Station PNEZD Data (OGL vs. After-Cutting) • 90° Vertical Cut (Toe = 0.0m) • Auto 5m Cross-Sections & 3D TIN</div>
+""", unsafe_allow_html=True)
+
+def load_pnezd(uploaded_file):
+    df = pd.read_csv(uploaded_file, header=None, names=['Pt', 'N', 'E', 'Z', 'Code'])
+    df = df[pd.to_numeric(df['N'], errors='coerce').notnull()].copy()
+    df[['N', 'E', 'Z']] = df[['N', 'E', 'Z']].astype(float)
+    df['Code'] = df['Code'].fillna('').astype(str).str.strip().str.upper()
+    df = df.groupby(['E', 'N'], as_index=False)['Z'].mean()
+    return df
+
+def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe_offset):
+    buf = io.BytesIO()
+    with PdfPages(buf) as pdf:
+        for i in range(0, len(sections_list), 2):
+            fig, axes = plt.subplots(2, 1, figsize=(11.69, 8.27))  # A4 Landscape
+            fig.suptitle(
+                f"{company_name} — {project_name} | Vertical Excavation Cross-Sections (Toe = {toe_offset:.2f}m)",
+                fontsize=11.5, fontweight='bold', y=0.98
+            )
+
+            for idx in range(2):
+                ax = axes[idx]
+                if i + idx >= len(sections_list):
+                    ax.axis('off')
+                    continue
+
+                sec = sections_list[i + idx]
+                dist_arr = sec['dist']
+                ogl_arr = sec['ogl']
+                cut_arr = sec['cut']
+                area = sec['area']
+                station = sec['station']
+
+                min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
+                datum = np.floor(min_rl - 1.0)
+
+                # बाएं और दाएं किनारे पर खड़ी दीवार (90° Vertical Wall)
+                ax.plot([dist_arr[0], dist_arr[0]], [ogl_arr[0], cut_arr[0]], 'b-', linewidth=1.6)
+                ax.plot([dist_arr[-1], dist_arr[-1]], [ogl_arr[-1], cut_arr[-1]], 'b-', linewidth=1.6)
+
+                ax.plot(dist_arr, ogl_arr, 'r-o', markersize=3, linewidth=1.4, label='OGL (Pre-Work)')
+                ax.plot(dist_arr, cut_arr, 'b-s', markersize=3, linewidth=1.4, label='After-Cutting (Bed)')
+                ax.fill_between(
+                    dist_arr, ogl_arr, cut_arr,
+                    where=(ogl_arr >= cut_arr), color='salmon', alpha=0.35,
+                    label=f'Excavated Area: {area:.2f} m²'
+                )
+
+                ax.set_ylim(bottom=datum)
+                ax.set_title(
+                    f"{axis_label}: {station:.2f} m  |  Datum: {datum:.2f} m  |  Cut Area: {area:.3f} m²",
+                    fontsize=9.5, fontweight='bold'
+                )
+                ax.set_ylabel("RL (m)", fontsize=8)
+                ax.grid(True, linestyle=':', alpha=0.5)
+                ax.legend(loc='upper right', fontsize=8, ncol=3)
+
+                # नीचे Level Table
+                step = max(1, len(dist_arr) // 10)
+                s_idx = list(range(0, len(dist_arr), step))
+                if (len(dist_arr) - 1) not in s_idx:
+                    s_idx.append(len(dist_arr) - 1)
+
+                d_lbl = [f"{dist_arr[k]:.1f}" for k in s_idx]
+                o_lbl = [f"{ogl_arr[k]:.2f}" for k in s_idx]
+                c_lbl = [f"{cut_arr[k]:.2f}" for k in s_idx]
+                diff_lbl = [f"{(ogl_arr[k] - cut_arr[k]):.2f}" for k in s_idx]
+
+                tbl = ax.table(
+                    cellText=[d_lbl, o_lbl, c_lbl, diff_lbl],
+                    rowLabels=["Dist (m)", "OGL (m)", "Cut RL (m)", "Depth (m)"],
+                    loc='bottom', bbox=[0.0, -0.40, 1.0, 0.30]
+                )
+                tbl.auto_set_font_size(False)
+                tbl.set_fontsize(6.5)
+                ax.set_xticks([])
+
+            plt.tight_layout(rect=[0.04, 0.05, 0.98, 0.95])
+            plt.subplots_adjust(hspace=0.60)
+            pdf.savefig(fig)
+            plt.close(fig)
+    buf.seek(0)
+    return buf.getvalue()
+
+def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list, company_name, project_name):
+    doc = ezdxf.new(dxfversion='R2010')
+    msp = doc.modelspace()
+
+    doc.layers.add("OGL_3D_TIN", color=1)          # Red
+    doc.layers.add("AFTER_CUT_3D_TIN", color=3)    # Green
+    doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
+    doc.layers.add("SECTION_PROFILES", color=5)    # Blue
+    doc.layers.add("TEXT_LABELS", color=2)         # Yellow
+
+    # 1. 3D Surfaces
+    pts_o = ogl_df[['E', 'N', 'Z']].values
+    for s in tri_ogl.simplices:
+        msp.add_3dface(
+            [tuple(pts_o[s[0]]), tuple(pts_o[s[1]]), tuple(pts_o[s[2]]), tuple(pts_o[s[2]])],
+            dxfattribs={'layer': 'OGL_3D_TIN'}
+        )
+
+    pts_c = cut_df[['E', 'N', 'Z']].values
+    for s in tri_cut.simplices:
+        msp.add_3dface(
+            [tuple(pts_c[s[0]]), tuple(pts_c[s[1]]), tuple(pts_c[s[2]]), tuple(pts_c[s[2]])],
+            dxfattribs={'layer': 'AFTER_CUT_3D_TIN'}
+        )
+
+    # 2. Outer Vertical Side Walls
+    interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
+    interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
+    coords = list(pit_poly.exterior.coords)
+    for i in range(len(coords) - 1):
+        x1, y1 = coords[i]
+        x2, y2 = coords[i + 1]
+        z1b, z2b = float(interp_cut(x1, y1)), float(interp_cut(x2, y2))
+        z1t, z2t = float(interp_ogl(x1, y1)), float(interp_ogl(x2, y2))
+        if not any(np.isnan([z1b, z2b, z1t, z2t])):
+            msp.add_3dface(
+                [(x1, y1, z1b), (x2, y2, z2b), (x2, y2, z2t), (x1, y1, z1t)],
+                dxfattribs={'layer': 'VERTICAL_WALL_3D'}
+            )
+
+    # 3. 2D Cross-Sections Layout (Right side of Plan)
+    base_x_start = ogl_df['E'].max() + 25.0
+    base_y_start = ogl_df['N'].max()
+    cols = 3
+    for idx, sec in enumerate(sections_list):
+        r_idx, c_idx = idx // cols, idx % cols
+        bx = base_x_start + c_idx * 45.0
+        by = base_y_start - r_idx * 22.0
+
+        dist_arr, ogl_arr, cut_arr = sec['dist'], sec['ogl'], sec['cut']
+        datum = np.floor(min(np.nanmin(ogl_arr), np.nanmin(cut_arr)) - 1.0)
+
+        msp.add_line((bx, by), (bx + dist_arr[-1], by), dxfattribs={'layer': 'SECTION_PROFILES'})
+        o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
+        c_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, cut_arr)]
+        msp.add_lwpolyline(o_pts, dxfattribs={'layer': 'OGL_3D_TIN'})
+        msp.add_lwpolyline(c_pts, dxfattribs={'layer': 'AFTER_CUT_3D_TIN'})
+        msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
+        msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
+
+        msp.add_text(
+            f"SEC {sec['station']:.2f}m | Area: {sec['area']:.2f} m2",
+            dxfattribs={'height': 0.45, 'layer': 'TEXT_LABELS'}
+        ).set_placement((bx, by - 1.5))
+
+    msp.add_text(
+        f"{company_name} - {project_name}",
+        dxfattribs={'height': 1.2, 'layer': 'TEXT_LABELS'}
+    ).set_placement((ogl_df['E'].min(), ogl_df['N'].max() + 4))
+
+    stream = io.StringIO()
+    doc.write(stream)
+    return stream.getvalue().encode('utf-8')
+
+# --- Sidebar Inputs ---
+with st.sidebar:
+    st.header("⚙️ Project & Survey Settings")
+    company_name = st.text_input("Company Name", value="SHIV ANSH INFRA")
+    project_name = st.text_input("Site / Metro Box Name", value="Metro Excavation Site")
+    
+    section_interval = st.number_input("Cross-Section Slice Interval (m)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
+    slice_direction = st.radio(
+        "Section Slicing Direction",
+        ["Along Northing (Y-Axis Sections)", "Along Easting (X-Axis Sections)"],
+        help="जिस दिशा में 5-5 मीटर पर क्रॉस-सेक्शन ड्रॉइंग काटनी है वह चुनें।"
+    )
+    toe_offset = st.number_input(
+        "Side Toe / Slope Buffer (m)", min_value=0.0, max_value=10.0, value=0.0, step=0.1,
+        help="0.00 m = खड़ी कटिंग (Bottom का आखिरी पॉइंट ही Top का एंडपॉइंट होगा)।"
+    )
+
+    st.divider()
+    ogl_file = st.file_uploader("1️⃣ Upload Single OGL File (PNEZD)", type=['csv', 'txt'])
+    cut_file = st.file_uploader("2️⃣ Upload Single After-Cutting File (PNEZD)", type=['csv', 'txt'])
+
+# --- Main Processing ---
+if ogl_file and cut_file:
+    try:
+        ogl_df = load_pnezd(ogl_file)
+        cut_df = load_pnezd(cut_file)
+
+        if len(ogl_df) < 3 or len(cut_df) < 3:
+            st.error("दोनों फाइलों में कम से कम 3 पॉइंट्स होना जरूरी है!")
+        else:
+            pts_ogl = ogl_df[['E', 'N']].values
+            pts_cut = cut_df[['E', 'N']].values
+
+            tri_ogl = Delaunay(pts_ogl)
+            tri_cut = Delaunay(pts_cut)
+
+            interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
+            interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
+
+            # Bottom (After-Cutting) के बाहरी कोनों को लॉक करके Vertical Wall Boundary बनाना
+            cut_hull = MultiPoint(pts_cut).convex_hull
+            excav_poly = cut_hull.buffer(toe_offset) if toe_offset > 0 else cut_hull
+            ogl_hull = MultiPoint(pts_ogl).convex_hull
+            valid_poly = excav_poly.intersection(ogl_hull)
+
+            if valid_poly.is_empty or valid_poly.area <= 0:
+                st.warning("OGL फाइल के पॉइंट्स After-Cutting एरिया को पूरी तरह कवर नहीं कर रहे हैं! कृपया OGL फाइल में बाहरी कोनों के पॉइंट्स चेक करें।")
+            else:
+                # A. High-Density 3D TIN Volume
+                sub_step = 0.25
+                min_x, min_y, max_x, max_y = valid_poly.bounds
+                gx = np.arange(min_x, max_x + sub_step, sub_step)
+                gy = np.arange(min_y, max_y + sub_step, sub_step)
+                GX, GY = np.meshgrid(gx, gy)
+
+                Z_top = interp_ogl(GX, GY)
+                Z_bot = interp_cut(GX, GY)
+                valid_mask = (~np.isnan(Z_top)) & (~np.isnan(Z_bot))
+                depth = np.where(valid_mask, Z_top - Z_bot, 0.0)
+                cut_mask = depth > 0
+
+                cell_area = sub_step * sub_step
+                total_area = float(np.sum(cut_mask) * cell_area)
+                tin_total_vol = float(np.sum(depth[cut_mask]) * cell_area)
+                avg_depth = (tin_total_vol / total_area) if total_area > 0 else 0.0
+
+                # B. Auto 5m Interval Cross-Sections
+                sections_list = []
+                sec_rows = []
+                prev_st, prev_area = None, 0.0
+
+                if "Northing" in slice_direction:
+                    stations = np.arange(np.ceil(min_y), np.floor(max_y) + 0.01, section_interval)
+                    axis_lbl = "Northing"
+                else:
+                    stations = np.arange(np.ceil(min_x), np.floor(max_x) + 0.01, section_interval)
+                    axis_lbl = "Easting"
+
+                for st_val in stations:
+                    if axis_lbl == "Northing":
+                        line = LineString([(min_x - 1, st_val), (max_x + 1, st_val)])
+                    else:
+                        line = LineString([(st_val, min_y - 1), (st_val, max_y + 1)])
+
+                    clipped = line.intersection(valid_poly)
+                    if clipped.is_empty or clipped.length < 0.5:
+                        continue
+
+                    if clipped.geom_type == 'MultiLineString':
+                        clipped = max(clipped.geoms, key=lambda g: g.length)
+
+                    seg_len = clipped.length
+                    n_pts = max(int(seg_len / 0.25) + 1, 5)
+                    dists = np.linspace(0, seg_len, n_pts)
+                    sample_pts = [clipped.interpolate(d) for d in dists]
+
+                    xs = np.array([p.x for p in sample_pts])
+                    ys = np.array([p.y for p in sample_pts])
+
+                    o_z = interp_ogl(xs, ys)
+                    c_z = interp_cut(xs, ys)
+                    ok = (~np.isnan(o_z)) & (~np.isnan(c_z))
+
+                    if np.sum(ok) < 2:
+                        continue
+
+                    d_clean = dists[ok] - dists[ok][0]
+                    o_clean = o_z[ok]
+                    c_clean = c_z[ok]
+                    diff_clean = np.maximum(o_clean - c_clean, 0.0)
+                    sec_area = float(np.trapezoid(diff_clean, d_clean))
+
+                    interval = (st_val - prev_st) if prev_st is not None else 0.0
+                    sec_vol = ((prev_area + sec_area) / 2.0) * interval if prev_st is not None else 0.0
+
+                    sections_list.append({
+                        'station': float(st_val), 'dist': d_clean,
+                        'ogl': o_clean, 'cut': c_clean, 'area': sec_area
+                    })
+                    sec_rows.append({
+                        f"{axis_lbl} Station (m)": round(float(st_val), 2),
+                        "Section Width (m)": round(float(d_clean[-1]), 2),
+                        "Interval (m)": round(float(interval), 2),
+                        "Cut Area (m²)": round(sec_area, 3),
+                        "Section Volume (m³)": round(sec_vol, 3)
+                    })
+                    prev_st, prev_area = float(st_val), sec_area
+
+                sec_df = pd.DataFrame(sec_rows)
+                sec_total_vol = sec_df["Section Volume (m³)"].sum() if not sec_df.empty else 0.0
+
+                # --- KPI Summary ---
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
+                k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
+                k3.metric("3D TIN Grid Volume", f"{tin_total_vol:,.3f} m³")
+                k4.metric("5m Cross-Section Volume", f"{sec_total_vol:,.3f} m³")
+
+                # --- Downloads ---
+                st.subheader("📥 One-Click Engineering Exports")
+                d1, d2, d3 = st.columns(3)
+
+                with d1:
+                    excel_buf = io.BytesIO()
+                    with pd.ExcelWriter(excel_buf, engine='openpyxl') as writer:
+                        summary_sheet = pd.DataFrame([{
+                            "Project": project_name,
+                            "Cut Type": "Vertical Cut (Toe=0.0m)" if toe_offset == 0 else f"Toe={toe_offset}m",
+                            "Plan Area (m²)": round(total_area, 3),
+                            "Avg Depth (m)": round(avg_depth, 3),
+                            "3D TIN Volume (m³)": round(tin_total_vol, 3),
+                            "5m Section Volume (m³)": round(sec_total_vol, 3)
+                        }])
+                        summary_sheet.to_excel(writer, index=False, sheet_name='Summary_Report')
+                        if not sec_df.empty:
+                            sec_df.to_excel(writer, index=False, sheet_name='5m_Cross_Sections_Qty')
+                    st.download_button(
+                        "📊 Download Billing Excel (.XLSX)", excel_buf.getvalue(),
+                        f"{project_name.replace(' ', '_')}_Qty.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True
+                    )
+
+                with d2:
+                    if sections_list:
+                        pdf_bytes = generate_grid_pdf(sections_list, company_name, project_name, axis_lbl, toe_offset)
+                        st.download_button(
+                            "📄 Download All 5m Sections (.PDF)", pdf_bytes,
+                            f"{project_name.replace(' ', '_')}_Sections.pdf",
+                            "application/pdf", use_container_width=True
+                        )
+
+                with d3:
+                    dxf_bytes = generate_grid_dxf(ogl_df, cut_df, valid_poly, tri_ogl, tri_cut, sections_list, company_name, project_name)
+                    st.download_button(
+                        "📐 Download 3D TIN + Sections (.DXF)", dxf_bytes,
+                        f"{project_name.replace(' ', '_')}_3D_Sections.dxf",
+                        "application/dxf", use_container_width=True
+                    )
+
+                # --- Visual Tabs ---
+                tab1, tab2, tab3 = st.tabs(["📊 5m Cross-Section Qty Table", "🗺️ 5m Grid Plan & Depth Map", "📈 Cross-Section Viewer"])
+
+                with tab1:
+                    st.dataframe(sec_df, use_container_width=True)
+
+                with tab2:
+                    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2))
+                    ax1.plot(pts_ogl[:, 0], pts_ogl[:, 1], 'r^', markersize=4, label='OGL Points')
+                    ax1.plot(pts_cut[:, 0], pts_cut[:, 1], 'bo', markersize=4, label='After-Cut Points')
+                    bx, by = valid_poly.exterior.xy
+                    ax1.plot(bx, by, 'g-', linewidth=2, label='Vertical Cut Outer Boundary')
+                    ax1.set_title("5m × 5m Survey Points & Pit Outer Boundary")
+                    ax1.set_xlabel("Easting (m)")
+                    ax1.set_ylabel("Northing (m)")
+                    ax1.set_aspect('equal')
+                    ax1.grid(True, linestyle=':', alpha=0.6)
+                    ax1.legend()
+
+                    masked_d = np.ma.masked_where(~cut_mask, depth)
+                    cf = ax2.pcolormesh(GX, GY, masked_d, cmap='YlOrRd', shading='auto')
+                    plt.colorbar(cf, ax=ax2, label="Cut Depth (m)")
+                    ax2.set_title(f"Excavation Depth Heatmap (TIN Vol: {tin_total_vol:.2f} m³)")
+                    ax2.set_xlabel("Easting (m)")
+                    ax2.set_ylabel("Northing (m)")
+                    ax2.set_aspect('equal')
+                    plt.tight_layout()
+                    st.pyplot(fig)
+
+                with tab3:
+                    if sections_list:
+                        sel_st = st.selectbox(f"Select {axis_lbl} Station (m)", [s['station'] for s in sections_list])
+                        sec = next(s for s in sections_list if s['station'] == sel_st)
+                        fig2, ax3 = plt.subplots(figsize=(10, 4.2))
+                        ax3.plot([sec['dist'][0], sec['dist'][0]], [sec['ogl'][0], sec['cut'][0]], 'b-', linewidth=1.8)
+                        ax3.plot([sec['dist'][-1], sec['dist'][-1]], [sec['ogl'][-1], sec['cut'][-1]], 'b-', linewidth=1.8)
+                        ax3.plot(sec['dist'], sec['ogl'], 'r-o', markersize=4, label='OGL (Pre-Work)')
+                        ax3.plot(sec['dist'], sec['cut'], 'b-s', markersize=4, label='After-Cutting (Bed)')
+                        ax3.fill_between(sec['dist'], sec['ogl'], sec['cut'], color='salmon', alpha=0.35, label=f"Cut Area: {sec['area']:.2f} m²")
+                        ax3.set_title(f"{axis_lbl}: {sel_st:.2f} m | Vertical Cut Area: {sec['area']:.3f} m²")
+                        ax3.set_xlabel("Distance Along Section (m)")
+                        ax3.set_ylabel("Elevation / RL (m)")
+                        ax3.grid(True, linestyle=':', alpha=0.6)
+                        ax3.legend()
+                        st.pyplot(fig2)
+
+    except Exception as e:
+        st.error(f"Error: {e}")
+else:
+    st.info("👈 बाईं ओर से एक OGL की फाइल और एक After-Cutting की फाइल (PNEZD) अपलोड करें।")
