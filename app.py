@@ -145,7 +145,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections with Clean Non-Overlapping Level Table
+    # 3. 2D Cross-Sections with Clean Level Table (Table Lines Closed at Datum 'by')
     base_x_start = ogl_df['E'].max() + 30.0
     base_y_start = ogl_df['N'].max()
     cols = 2
@@ -161,7 +161,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         width = dist_arr[-1]
         datum = np.floor(min(np.nanmin(ogl_arr), np.nanmin(cut_arr)) - 1.0)
 
-        # Profile Polylines + Left/Right Vertical Walls
+        # Profile Polylines + Left/Right Vertical Cut Walls ONLY
         o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
         c_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, cut_arr)]
         msp.add_lwpolyline(o_pts, dxfattribs={'layer': 'OGL_3D_TIN'})
@@ -169,7 +169,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
-        # 4-Row Level Band Table (पर्याप्त ऊँचाई ताकि कोई भी टेक्स्ट ओवरलैप न हो)
+        # 4-Row Level Band Table (Closed strictly at top line 'by')
         label_col_w = 3.8
         row_h = 2.2
         num_rows = 4
@@ -185,7 +185,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line((bx, by), (bx, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
         msp.add_line((x_right, by), (x_right, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
-        # Row Headers (Centered in Label Column)
+        # Row Headers
         row_names = ["DIST (m)", "OGL (m)", "CUT (m)", "DEPTH (m)"]
         for r, r_name in enumerate(row_names):
             y_mid = by - (r * row_h) - (row_h / 2.0)
@@ -205,10 +205,9 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dep_val = max(o_val - c_val, 0.0)
             x_pos = bx + d_val
 
-            # Vertical grid line from OGL down to table bottom
-            msp.add_line((x_pos, by + (o_val - datum)), (x_pos, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
+            # Vertical table column line strictly inside the table (from 'by' to 'table_bottom')
+            msp.add_line((x_pos, by), (x_pos, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
-            # आखिरी दाएं किनारे पर टेक्स्ट को बाईं ओर रखें ताकि बॉर्डर से बाहर न जाए
             if abs(d_val - width) < 0.05:
                 txt_x = x_pos - 0.35
             else:
