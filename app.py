@@ -7,6 +7,7 @@ from scipy.spatial import Delaunay
 from scipy.interpolate import LinearNDInterpolator
 from shapely.geometry import MultiPoint, LineString
 import ezdxf
+from ezdxf.enums import TextEntityAlignment
 import io
 
 st.set_page_config(
@@ -144,12 +145,12 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections with Full Engineering Level Table
-    base_x_start = ogl_df['E'].max() + 25.0
+    # 3. 2D Cross-Sections with Clean Non-Overlapping Level Table
+    base_x_start = ogl_df['E'].max() + 30.0
     base_y_start = ogl_df['N'].max()
     cols = 2
-    x_spacing = 55.0
-    y_spacing = 28.0
+    x_spacing = 60.0
+    y_spacing = 34.0
 
     for idx, sec in enumerate(sections_list):
         r_idx, c_idx = idx // cols, idx % cols
@@ -168,31 +169,32 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
-        # 4-Row Level Band Table below Datum (by)
-        label_col_w = 3.2
-        row_h = 1.1
+        # 4-Row Level Band Table (पर्याप्त ऊँचाई ताकि कोई भी टेक्स्ट ओवरलैप न हो)
+        label_col_w = 3.8
+        row_h = 2.2
         num_rows = 4
         table_bottom = by - (num_rows * row_h)
         x_left = bx - label_col_w
         x_right = bx + width
 
-        # Horizontal Table Grid Lines
         for r in range(num_rows + 1):
             y_line = by - (r * row_h)
             msp.add_line((x_left, y_line), (x_right, y_line), dxfattribs={'layer': 'SECTION_TABLE'})
 
-        # Left Border & Label Divider
         msp.add_line((x_left, by), (x_left, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
         msp.add_line((bx, by), (bx, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
         msp.add_line((x_right, by), (x_right, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
-        # Row Headers
+        # Row Headers (Centered in Label Column)
         row_names = ["DIST (m)", "OGL (m)", "CUT (m)", "DEPTH (m)"]
         for r, r_name in enumerate(row_names):
-            y_txt = by - (r * row_h) - 0.75
-            msp.add_text(r_name, dxfattribs={'height': 0.32, 'layer': 'TEXT_LABELS'}).set_placement((x_left + 0.2, y_txt))
+            y_mid = by - (r * row_h) - (row_h / 2.0)
+            msp.add_text(
+                r_name,
+                dxfattribs={'height': 0.32, 'layer': 'TEXT_LABELS'}
+            ).set_placement((x_left + label_col_w / 2.0, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # Sample Stations along Section (at grid_step interval + end point)
+        # Sample Stations along Section
         sample_dists = list(np.arange(0.0, width, grid_step))
         if len(sample_dists) == 0 or abs(sample_dists[-1] - width) > 0.1:
             sample_dists.append(width)
@@ -203,28 +205,34 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dep_val = max(o_val - c_val, 0.0)
             x_pos = bx + d_val
 
-            # Vertical drop line from OGL to table bottom
+            # Vertical grid line from OGL down to table bottom
             msp.add_line((x_pos, by + (o_val - datum)), (x_pos, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
-            # Write rotated/aligned Level Texts inside each cell
+            # आखिरी दाएं किनारे पर टेक्स्ट को बाईं ओर रखें ताकि बॉर्डर से बाहर न जाए
+            if abs(d_val - width) < 0.05:
+                txt_x = x_pos - 0.35
+            else:
+                txt_x = x_pos + 0.35
+
             vals = [f"{d_val:.2f}", f"{o_val:.2f}", f"{c_val:.2f}", f"{dep_val:.2f}"]
             for r, val_str in enumerate(vals):
-                y_txt = by - (r * row_h) - 0.85
+                y_mid = by - (r * row_h) - (row_h / 2.0)
                 msp.add_text(
                     val_str,
-                    dxfattribs={'height': 0.28, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
-                ).set_placement((x_pos + 0.12, y_txt))
+                    dxfattribs={'height': 0.26, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
+                ).set_placement((txt_x, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # Section Title & Datum Info
+        # Section Title below Table
         msp.add_text(
             f"SEC: {sec['station']:.2f}m | DATUM: {datum:.2f}m | CUT AREA: {sec['area']:.3f} m2",
             dxfattribs={'height': 0.45, 'layer': 'TEXT_LABELS'}
-        ).set_placement((x_left, table_bottom - 0.9))
+        ).set_placement((x_left, table_bottom - 1.1))
 
+    # Main Title placed neatly above the 3D Plan on the left
     msp.add_text(
         f"{company_name} - {project_name}",
-        dxfattribs={'height': 1.2, 'layer': 'TEXT_LABELS'}
-    ).set_placement((ogl_df['E'].min(), ogl_df['N'].max() + 4))
+        dxfattribs={'height': 0.9, 'layer': 'TEXT_LABELS'}
+    ).set_placement((ogl_df['E'].min(), ogl_df['N'].max() + 3.5))
 
     stream = io.StringIO()
     doc.write(stream)
