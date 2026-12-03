@@ -103,16 +103,18 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
     buf.seek(0)
     return buf.getvalue()
 
-def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list, company_name, project_name):
+def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list, company_name, project_name, grid_step):
     doc = ezdxf.new(dxfversion='R2010')
     msp = doc.modelspace()
 
-    doc.layers.add("OGL_3D_TIN", color=1)
-    doc.layers.add("AFTER_CUT_3D_TIN", color=3)
-    doc.layers.add("VERTICAL_WALL_3D", color=4)
-    doc.layers.add("SECTION_PROFILES", color=5)
-    doc.layers.add("TEXT_LABELS", color=2)
+    doc.layers.add("OGL_3D_TIN", color=1)          # Red
+    doc.layers.add("AFTER_CUT_3D_TIN", color=3)    # Green
+    doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
+    doc.layers.add("SECTION_TABLE", color=8)       # Gray
+    doc.layers.add("TEXT_LABELS", color=2)         # Yellow
+    doc.layers.add("LEVEL_VALUES", color=7)        # White
 
+    # 1. 3D Surfaces
     pts_o = ogl_df[['E', 'N', 'Z']].values
     for s in tri_ogl.simplices:
         msp.add_3dface(
@@ -127,6 +129,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dxfattribs={'layer': 'AFTER_CUT_3D_TIN'}
         )
 
+    # 2. Outer Vertical Walls
     interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
     interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
     coords = list(pit_poly.exterior.coords)
@@ -141,18 +144,23 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
+    # 3. 2D Cross-Sections with Full Engineering Level Table
     base_x_start = ogl_df['E'].max() + 25.0
     base_y_start = ogl_df['N'].max()
-    cols = 3
+    cols = 2
+    x_spacing = 55.0
+    y_spacing = 28.0
+
     for idx, sec in enumerate(sections_list):
         r_idx, c_idx = idx // cols, idx % cols
-        bx = base_x_start + c_idx * 45.0
-        by = base_y_start - r_idx * 22.0
+        bx = base_x_start + c_idx * x_spacing
+        by = base_y_start - r_idx * y_spacing
 
         dist_arr, ogl_arr, cut_arr = sec['dist'], sec['ogl'], sec['cut']
+        width = dist_arr[-1]
         datum = np.floor(min(np.nanmin(ogl_arr), np.nanmin(cut_arr)) - 1.0)
 
-        msp.add_line((bx, by), (bx + dist_arr[-1], by), dxfattribs={'layer': 'SECTION_PROFILES'})
+        # Profile Polylines + Left/Right Vertical Walls
         o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
         c_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, cut_arr)]
         msp.add_lwpolyline(o_pts, dxfattribs={'layer': 'OGL_3D_TIN'})
@@ -160,10 +168,58 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
+        # 4-Row Level Band Table below Datum (by)
+        label_col_w = 3.2
+        row_h = 1.1
+        num_rows = 4
+        table_bottom = by - (num_rows * row_h)
+        x_left = bx - label_col_w
+        x_right = bx + width
+
+        # Horizontal Table Grid Lines
+        for r in range(num_rows + 1):
+            y_line = by - (r * row_h)
+            msp.add_line((x_left, y_line), (x_right, y_line), dxfattribs={'layer': 'SECTION_TABLE'})
+
+        # Left Border & Label Divider
+        msp.add_line((x_left, by), (x_left, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
+        msp.add_line((bx, by), (bx, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
+        msp.add_line((x_right, by), (x_right, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
+
+        # Row Headers
+        row_names = ["DIST (m)", "OGL (m)", "CUT (m)", "DEPTH (m)"]
+        for r, r_name in enumerate(row_names):
+            y_txt = by - (r * row_h) - 0.75
+            msp.add_text(r_name, dxfattribs={'height': 0.32, 'layer': 'TEXT_LABELS'}).set_placement((x_left + 0.2, y_txt))
+
+        # Sample Stations along Section (at grid_step interval + end point)
+        sample_dists = list(np.arange(0.0, width, grid_step))
+        if len(sample_dists) == 0 or abs(sample_dists[-1] - width) > 0.1:
+            sample_dists.append(width)
+
+        for d_val in sample_dists:
+            o_val = float(np.interp(d_val, dist_arr, ogl_arr))
+            c_val = float(np.interp(d_val, dist_arr, cut_arr))
+            dep_val = max(o_val - c_val, 0.0)
+            x_pos = bx + d_val
+
+            # Vertical drop line from OGL to table bottom
+            msp.add_line((x_pos, by + (o_val - datum)), (x_pos, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
+
+            # Write rotated/aligned Level Texts inside each cell
+            vals = [f"{d_val:.2f}", f"{o_val:.2f}", f"{c_val:.2f}", f"{dep_val:.2f}"]
+            for r, val_str in enumerate(vals):
+                y_txt = by - (r * row_h) - 0.85
+                msp.add_text(
+                    val_str,
+                    dxfattribs={'height': 0.28, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
+                ).set_placement((x_pos + 0.12, y_txt))
+
+        # Section Title & Datum Info
         msp.add_text(
-            f"SEC {sec['station']:.2f}m | Area: {sec['area']:.2f} m2",
+            f"SEC: {sec['station']:.2f}m | DATUM: {datum:.2f}m | CUT AREA: {sec['area']:.3f} m2",
             dxfattribs={'height': 0.45, 'layer': 'TEXT_LABELS'}
-        ).set_placement((bx, by - 1.5))
+        ).set_placement((x_left, table_bottom - 0.9))
 
     msp.add_text(
         f"{company_name} - {project_name}",
@@ -221,7 +277,6 @@ if ogl_file and cut_file:
             if valid_poly.is_empty or valid_poly.area <= 0:
                 st.warning("OGL फाइल के पॉइंट्स After-Cutting एरिया को पूरी तरह कवर नहीं कर रहे हैं!")
             else:
-                # A. Exact 3D TIN Surface Volume (0.10m Fine Grid)
                 sub_step = 0.10
                 min_x, min_y, max_x, max_y = valid_poly.bounds
                 gx = np.arange(min_x, max_x + sub_step/2, sub_step)
@@ -239,7 +294,6 @@ if ogl_file and cut_file:
                 tin_total_vol = float(np.sum(depth[cut_mask]) * cell_area)
                 avg_depth = (tin_total_vol / total_area) if total_area > 0 else 0.0
 
-                # B. Auto 5m Interval Cross-Sections (Exact Start Edge to End Edge)
                 sections_list = []
                 sec_rows = []
                 prev_st, prev_area = None, 0.0
@@ -256,7 +310,6 @@ if ogl_file and cut_file:
                     stations.append(end_edge)
 
                 for st_val in stations:
-                    # किनारे पर Numerical Precision के लिए हल्का सा अंदर शिफ्ट (1e-4)
                     query_val = st_val
                     if abs(st_val - start_edge) < 1e-6:
                         query_val = start_edge + 1e-4
@@ -315,14 +368,12 @@ if ogl_file and cut_file:
                 sec_df = pd.DataFrame(sec_rows)
                 sec_total_vol = sec_df["Section Volume (m³)"].sum() if not sec_df.empty else 0.0
 
-                # --- KPI Summary ---
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
                 k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
                 k3.metric("3D TIN Surface Volume", f"{tin_total_vol:,.3f} m³")
                 k4.metric("5m Cross-Section Volume", f"{sec_total_vol:,.3f} m³")
 
-                # --- Downloads ---
                 st.subheader("📥 One-Click Engineering Exports")
                 d1, d2, d3 = st.columns(3)
 
@@ -357,14 +408,13 @@ if ogl_file and cut_file:
                         )
 
                 with d3:
-                    dxf_bytes = generate_grid_dxf(ogl_df, cut_df, valid_poly, tri_ogl, tri_cut, sections_list, company_name, project_name)
+                    dxf_bytes = generate_grid_dxf(ogl_df, cut_df, valid_poly, tri_ogl, tri_cut, sections_list, company_name, project_name, section_interval)
                     st.download_button(
                         "📐 Download 3D TIN + Sections (.DXF)", dxf_bytes,
                         f"{project_name.replace(' ', '_')}_3D_Sections.dxf",
                         "application/dxf", use_container_width=True
                     )
 
-                # --- Visual Tabs ---
                 tab1, tab2, tab3 = st.tabs(["📊 5m Cross-Section Qty Table", "🗺️ 5m Grid Plan & Depth Map", "📈 Cross-Section Viewer"])
 
                 with tab1:
