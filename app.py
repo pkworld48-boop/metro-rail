@@ -15,7 +15,6 @@ st.set_page_config(
     layout="wide"
 )
 
-# क्लीन हेडर स्टाइल
 st.markdown("""
     <style>
     .main-header {font-size: 26px; font-weight: 700; color: #1B365D; margin-bottom: 0px;}
@@ -37,7 +36,7 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
     buf = io.BytesIO()
     with PdfPages(buf) as pdf:
         for i in range(0, len(sections_list), 2):
-            fig, axes = plt.subplots(2, 1, figsize=(11.69, 8.27))  # A4 Landscape
+            fig, axes = plt.subplots(2, 1, figsize=(11.69, 8.27))
             fig.suptitle(
                 f"{company_name} — {project_name} | Vertical Excavation Cross-Sections (Toe = {toe_offset:.2f}m)",
                 fontsize=11.5, fontweight='bold', y=0.98
@@ -59,10 +58,8 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
                 datum = np.floor(min_rl - 1.0)
 
-                # बाएं और दाएं किनारे पर खड़ी दीवार (90° Vertical Wall)
                 ax.plot([dist_arr[0], dist_arr[0]], [ogl_arr[0], cut_arr[0]], 'b-', linewidth=1.6)
                 ax.plot([dist_arr[-1], dist_arr[-1]], [ogl_arr[-1], cut_arr[-1]], 'b-', linewidth=1.6)
-
                 ax.plot(dist_arr, ogl_arr, 'r-o', markersize=3, linewidth=1.4, label='OGL (Pre-Work)')
                 ax.plot(dist_arr, cut_arr, 'b-s', markersize=3, linewidth=1.4, label='After-Cutting (Bed)')
                 ax.fill_between(
@@ -80,7 +77,6 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 ax.grid(True, linestyle=':', alpha=0.5)
                 ax.legend(loc='upper right', fontsize=8, ncol=3)
 
-                # नीचे Level Table
                 step = max(1, len(dist_arr) // 10)
                 s_idx = list(range(0, len(dist_arr), step))
                 if (len(dist_arr) - 1) not in s_idx:
@@ -111,13 +107,12 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
     doc = ezdxf.new(dxfversion='R2010')
     msp = doc.modelspace()
 
-    doc.layers.add("OGL_3D_TIN", color=1)          # Red
-    doc.layers.add("AFTER_CUT_3D_TIN", color=3)    # Green
-    doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
-    doc.layers.add("SECTION_PROFILES", color=5)    # Blue
-    doc.layers.add("TEXT_LABELS", color=2)         # Yellow
+    doc.layers.add("OGL_3D_TIN", color=1)
+    doc.layers.add("AFTER_CUT_3D_TIN", color=3)
+    doc.layers.add("VERTICAL_WALL_3D", color=4)
+    doc.layers.add("SECTION_PROFILES", color=5)
+    doc.layers.add("TEXT_LABELS", color=2)
 
-    # 1. 3D Surfaces
     pts_o = ogl_df[['E', 'N', 'Z']].values
     for s in tri_ogl.simplices:
         msp.add_3dface(
@@ -132,7 +127,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dxfattribs={'layer': 'AFTER_CUT_3D_TIN'}
         )
 
-    # 2. Outer Vertical Side Walls
     interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
     interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
     coords = list(pit_poly.exterior.coords)
@@ -147,7 +141,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections Layout (Right side of Plan)
     base_x_start = ogl_df['E'].max() + 25.0
     base_y_start = ogl_df['N'].max()
     cols = 3
@@ -220,20 +213,19 @@ if ogl_file and cut_file:
             interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
             interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
 
-            # Bottom (After-Cutting) के बाहरी कोनों को लॉक करके Vertical Wall Boundary बनाना
             cut_hull = MultiPoint(pts_cut).convex_hull
             excav_poly = cut_hull.buffer(toe_offset) if toe_offset > 0 else cut_hull
             ogl_hull = MultiPoint(pts_ogl).convex_hull
             valid_poly = excav_poly.intersection(ogl_hull)
 
             if valid_poly.is_empty or valid_poly.area <= 0:
-                st.warning("OGL फाइल के पॉइंट्स After-Cutting एरिया को पूरी तरह कवर नहीं कर रहे हैं! कृपया OGL फाइल में बाहरी कोनों के पॉइंट्स चेक करें।")
+                st.warning("OGL फाइल के पॉइंट्स After-Cutting एरिया को पूरी तरह कवर नहीं कर रहे हैं!")
             else:
-                # A. High-Density 3D TIN Volume
-                sub_step = 0.25
+                # A. Exact 3D TIN Surface Volume (0.10m Fine Grid)
+                sub_step = 0.10
                 min_x, min_y, max_x, max_y = valid_poly.bounds
-                gx = np.arange(min_x, max_x + sub_step, sub_step)
-                gy = np.arange(min_y, max_y + sub_step, sub_step)
+                gx = np.arange(min_x, max_x + sub_step/2, sub_step)
+                gy = np.arange(min_y, max_y + sub_step/2, sub_step)
                 GX, GY = np.meshgrid(gx, gy)
 
                 Z_top = interp_ogl(GX, GY)
@@ -243,37 +235,48 @@ if ogl_file and cut_file:
                 cut_mask = depth > 0
 
                 cell_area = sub_step * sub_step
-                total_area = float(np.sum(cut_mask) * cell_area)
+                total_area = float(valid_poly.area)
                 tin_total_vol = float(np.sum(depth[cut_mask]) * cell_area)
                 avg_depth = (tin_total_vol / total_area) if total_area > 0 else 0.0
 
-                # B. Auto 5m Interval Cross-Sections
+                # B. Auto 5m Interval Cross-Sections (Exact Start Edge to End Edge)
                 sections_list = []
                 sec_rows = []
                 prev_st, prev_area = None, 0.0
 
                 if "Northing" in slice_direction:
-                    stations = np.arange(np.ceil(min_y), np.floor(max_y) + 0.01, section_interval)
+                    start_edge, end_edge = min_y, max_y
                     axis_lbl = "Northing"
                 else:
-                    stations = np.arange(np.ceil(min_x), np.floor(max_x) + 0.01, section_interval)
+                    start_edge, end_edge = min_x, max_x
                     axis_lbl = "Easting"
 
+                stations = list(np.arange(start_edge, end_edge, section_interval))
+                if len(stations) == 0 or abs(stations[-1] - end_edge) > 0.05:
+                    stations.append(end_edge)
+
                 for st_val in stations:
+                    # किनारे पर Numerical Precision के लिए हल्का सा अंदर शिफ्ट (1e-4)
+                    query_val = st_val
+                    if abs(st_val - start_edge) < 1e-6:
+                        query_val = start_edge + 1e-4
+                    elif abs(st_val - end_edge) < 1e-6:
+                        query_val = end_edge - 1e-4
+
                     if axis_lbl == "Northing":
-                        line = LineString([(min_x - 1, st_val), (max_x + 1, st_val)])
+                        line = LineString([(min_x - 1, query_val), (max_x + 1, query_val)])
                     else:
-                        line = LineString([(st_val, min_y - 1), (st_val, max_y + 1)])
+                        line = LineString([(query_val, min_y - 1), (query_val, max_y + 1)])
 
                     clipped = line.intersection(valid_poly)
-                    if clipped.is_empty or clipped.length < 0.5:
+                    if clipped.is_empty or clipped.length < 0.2:
                         continue
 
                     if clipped.geom_type == 'MultiLineString':
                         clipped = max(clipped.geoms, key=lambda g: g.length)
 
                     seg_len = clipped.length
-                    n_pts = max(int(seg_len / 0.25) + 1, 5)
+                    n_pts = max(int(seg_len / 0.20) + 1, 5)
                     dists = np.linspace(0, seg_len, n_pts)
                     sample_pts = [clipped.interpolate(d) for d in dists]
 
@@ -297,7 +300,7 @@ if ogl_file and cut_file:
                     sec_vol = ((prev_area + sec_area) / 2.0) * interval if prev_st is not None else 0.0
 
                     sections_list.append({
-                        'station': float(st_val), 'dist': d_clean,
+                        'station': round(float(st_val), 2), 'dist': d_clean,
                         'ogl': o_clean, 'cut': c_clean, 'area': sec_area
                     })
                     sec_rows.append({
@@ -316,7 +319,7 @@ if ogl_file and cut_file:
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
                 k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
-                k3.metric("3D TIN Grid Volume", f"{tin_total_vol:,.3f} m³")
+                k3.metric("3D TIN Surface Volume", f"{tin_total_vol:,.3f} m³")
                 k4.metric("5m Cross-Section Volume", f"{sec_total_vol:,.3f} m³")
 
                 # --- Downloads ---
