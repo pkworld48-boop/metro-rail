@@ -33,7 +33,16 @@ def load_pnezd(uploaded_file):
     df = df.groupby(['E', 'N'], as_index=False)['Z'].mean()
     return df
 
-def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe_offset):
+def get_grid_offsets(width, grid_step):
+    """केवल तय इंटरवल (जैसे 0.0, 5.0, 10.0, 15.0) और आखिरी कोने का ऑफसेट निकालता है"""
+    offs = list(np.arange(0.0, width, grid_step))
+    if len(offs) == 0 or abs(offs[-1] - width) > 0.05:
+        offs.append(width)
+    else:
+        offs[-1] = width
+    return np.array(offs)
+
+def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe_offset, grid_step):
     buf = io.BytesIO()
     with PdfPages(buf) as pdf:
         for i in range(0, len(sections_list), 2):
@@ -55,14 +64,28 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 cut_arr = sec['cut']
                 area = sec['area']
                 station = sec['station']
+                width = dist_arr[-1]
+
+                # केवल तय ग्रिड इंटरवल (0.0, 5.0, 10.0, 15.0) पर लेवल्स निकालें
+                grid_offs = get_grid_offsets(width, grid_step)
+                grid_ogl = np.interp(grid_offs, dist_arr, ogl_arr)
+                grid_cut = np.interp(grid_offs, dist_arr, cut_arr)
+                grid_depth = np.maximum(grid_ogl - grid_cut, 0.0)
 
                 min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
                 datum = np.floor(min_rl - 1.0)
 
+                # बाएं और दाएं किनारे पर 90° खड़ी दीवार
                 ax.plot([dist_arr[0], dist_arr[0]], [ogl_arr[0], cut_arr[0]], 'b-', linewidth=1.6)
                 ax.plot([dist_arr[-1], dist_arr[-1]], [ogl_arr[-1], cut_arr[-1]], 'b-', linewidth=1.6)
-                ax.plot(dist_arr, ogl_arr, 'r-o', markersize=3, linewidth=1.4, label='OGL (Pre-Work)')
-                ax.plot(dist_arr, cut_arr, 'b-s', markersize=3, linewidth=1.4, label='After-Cutting (Bed)')
+
+                # स्मूथ प्रोफाइल लाइन + केवल 5m ग्रिड पॉइंट्स पर मार्कर डॉट्स
+                ax.plot(dist_arr, ogl_arr, 'r-', linewidth=1.4)
+                ax.plot(grid_offs, grid_ogl, 'ro', markersize=4.5, label='OGL (Pre-Work)')
+
+                ax.plot(dist_arr, cut_arr, 'b-', linewidth=1.4)
+                ax.plot(grid_offs, grid_cut, 'bs', markersize=4.5, label='After-Cutting (Bed)')
+
                 ax.fill_between(
                     dist_arr, ogl_arr, cut_arr,
                     where=(ogl_arr >= cut_arr), color='salmon', alpha=0.35,
@@ -79,15 +102,11 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 ax.grid(True, linestyle=':', alpha=0.5)
                 ax.legend(loc='upper right', fontsize=8, ncol=3)
 
-                step = max(1, len(dist_arr) // 10)
-                s_idx = list(range(0, len(dist_arr), step))
-                if (len(dist_arr) - 1) not in s_idx:
-                    s_idx.append(len(dist_arr) - 1)
-
-                d_lbl = [f"{dist_arr[k]:.1f}" for k in s_idx]
-                o_lbl = [f"{ogl_arr[k]:.2f}" for k in s_idx]
-                c_lbl = [f"{cut_arr[k]:.2f}" for k in s_idx]
-                diff_lbl = [f"{(ogl_arr[k] - cut_arr[k]):.2f}" for k in s_idx]
+                # नीचे Level Table में सिर्फ़ 5m ग्रिड ऑफसेट्स (0.0, 5.0, 10.0, 15.0)
+                d_lbl = [f"{d:.2f}" for d in grid_offs]
+                o_lbl = [f"{z:.2f}" for z in grid_ogl]
+                c_lbl = [f"{z:.2f}" for z in grid_cut]
+                diff_lbl = [f"{dp:.2f}" for dp in grid_depth]
 
                 tbl = ax.table(
                     cellText=[d_lbl, o_lbl, c_lbl, diff_lbl],
@@ -95,7 +114,7 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                     loc='bottom', bbox=[0.0, -0.40, 1.0, 0.30]
                 )
                 tbl.auto_set_font_size(False)
-                tbl.set_fontsize(6.5)
+                tbl.set_fontsize(7.5 if len(grid_offs) <= 12 else 6.0)
                 ax.set_xticks([])
 
             plt.tight_layout(rect=[0.04, 0.05, 0.98, 0.95])
@@ -165,9 +184,8 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         max_rl = max(np.nanmax(ogl_arr), np.nanmax(cut_arr))
         min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
         datum = np.floor(min_rl - 1.0)
-        top_scale_rl = np.ceil(max_rl * 2.0) / 2.0  # 0.5m के गुणांक तक ऊपर ले जाएं
+        top_scale_rl = np.ceil(max_rl * 2.0) / 2.0
 
-        # Profile Polylines + Left/Right Vertical Cut Walls
         o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
         c_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, cut_arr)]
         msp.add_lwpolyline(o_pts, dxfattribs={'layer': 'OGL_3D_TIN'})
@@ -175,7 +193,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
-        # --- Left Side Vertical Elevation Scale at 0.5m Interval ---
+        # Left Side Vertical Elevation Scale at 0.5m Interval
         axis_x = bx - 0.65
         y_axis_top = by + (top_scale_rl - datum)
         msp.add_line((axis_x, by), (axis_x, y_axis_top), dxfattribs={'layer': 'VERTICAL_SCALE'})
@@ -183,9 +201,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         rl_ticks = np.arange(datum, top_scale_rl + 0.01, 0.5)
         for rl_val in rl_ticks:
             y_pos = by + (rl_val - datum)
-            # Tick mark
             msp.add_line((axis_x - 0.25, y_pos), (axis_x, y_pos), dxfattribs={'layer': 'VERTICAL_SCALE'})
-            # RL Label text (e.g., 94.50, 95.00, 95.50...)
             msp.add_text(
                 f"{rl_val:.2f}",
                 dxfattribs={'height': 0.22, 'layer': 'LEVEL_VALUES'}
@@ -207,7 +223,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line((bx, by), (bx, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
         msp.add_line((x_right, by), (x_right, table_bottom), dxfattribs={'layer': 'SECTION_TABLE'})
 
-        # Row Headers
         row_names = ["DIST (m)", "OGL (m)", "CUT (m)", "DEPTH (m)"]
         for r, r_name in enumerate(row_names):
             y_mid = by - (r * row_h) - (row_h / 2.0)
@@ -216,11 +231,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'height': 0.32, 'layer': 'TEXT_LABELS'}
             ).set_placement((x_left + label_col_w / 2.0, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # Sample Stations along Section
-        sample_dists = list(np.arange(0.0, width, grid_step))
-        if len(sample_dists) == 0 or abs(sample_dists[-1] - width) > 0.1:
-            sample_dists.append(width)
-
+        sample_dists = get_grid_offsets(width, grid_step)
         for d_val in sample_dists:
             o_val = float(np.interp(d_val, dist_arr, ogl_arr))
             c_val = float(np.interp(d_val, dist_arr, cut_arr))
@@ -242,7 +253,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                     dxfattribs={'height': 0.26, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
                 ).set_placement((txt_x, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # --- Outer Frame Box & Footer Title Bar ---
+        # Outer Frame Box & Footer Title Bar
         pad_x = 2.2
         pad_top = 2.2
         title_strip_h = 1.6
@@ -269,7 +280,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dxfattribs={'height': 0.42, 'layer': 'TEXT_LABELS'}
         ).set_placement((title_x_mid, title_y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-    # Main Title placed neatly above the 3D Plan on the left
     msp.add_text(
         f"{company_name} - {project_name}",
         dxfattribs={'height': 0.9, 'layer': 'TEXT_LABELS'}
@@ -285,7 +295,7 @@ with st.sidebar:
     company_name = st.text_input("Company Name", value="SHIV ANSH INFRA")
     project_name = st.text_input("Site / Metro Box Name", value="Metro Excavation Site")
     
-    section_interval = st.number_input("Cross-Section Slice Interval (m)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
+    section_interval = st.number_input("Grid & Section Interval (m)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
     slice_direction = st.radio(
         "Section Slicing Direction",
         ["Along Northing (Y-Axis Sections)", "Along Easting (X-Axis Sections)"],
@@ -449,7 +459,7 @@ if ogl_file and cut_file:
 
                 with d2:
                     if sections_list:
-                        pdf_bytes = generate_grid_pdf(sections_list, company_name, project_name, axis_lbl, toe_offset)
+                        pdf_bytes = generate_grid_pdf(sections_list, company_name, project_name, axis_lbl, toe_offset, section_interval)
                         st.download_button(
                             "📄 Download All 5m Sections (.PDF)", pdf_bytes,
                             f"{project_name.replace(' ', '_')}_Sections.pdf",
@@ -496,11 +506,17 @@ if ogl_file and cut_file:
                     if sections_list:
                         sel_st = st.selectbox(f"Select {axis_lbl} Station (m)", [s['station'] for s in sections_list])
                         sec = next(s for s in sections_list if s['station'] == sel_st)
+                        g_offs = get_grid_offsets(sec['dist'][-1], section_interval)
+                        g_ogl = np.interp(g_offs, sec['dist'], sec['ogl'])
+                        g_cut = np.interp(g_offs, sec['dist'], sec['cut'])
+
                         fig2, ax3 = plt.subplots(figsize=(10, 4.2))
                         ax3.plot([sec['dist'][0], sec['dist'][0]], [sec['ogl'][0], sec['cut'][0]], 'b-', linewidth=1.8)
                         ax3.plot([sec['dist'][-1], sec['dist'][-1]], [sec['ogl'][-1], sec['cut'][-1]], 'b-', linewidth=1.8)
-                        ax3.plot(sec['dist'], sec['ogl'], 'r-o', markersize=4, label='OGL (Pre-Work)')
-                        ax3.plot(sec['dist'], sec['cut'], 'b-s', markersize=4, label='After-Cutting (Bed)')
+                        ax3.plot(sec['dist'], sec['ogl'], 'r-', linewidth=1.5)
+                        ax3.plot(g_offs, g_ogl, 'ro', markersize=5, label='OGL (Pre-Work)')
+                        ax3.plot(sec['dist'], sec['cut'], 'b-', linewidth=1.5)
+                        ax3.plot(g_offs, g_cut, 'bs', markersize=5, label='After-Cutting (Bed)')
                         ax3.fill_between(sec['dist'], sec['ogl'], sec['cut'], color='salmon', alpha=0.35, label=f"Cut Area: {sec['area']:.2f} m²")
                         ax3.set_title(f"{axis_lbl}: {sel_st:.2f} m | Vertical Cut Area: {sec['area']:.3f} m²")
                         ax3.set_xlabel("Distance Along Section (m)")
