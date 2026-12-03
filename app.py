@@ -70,6 +70,7 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 )
 
                 ax.set_ylim(bottom=datum)
+                ax.set_yticks(np.arange(datum, np.ceil(np.nanmax(ogl_arr)) + 0.5, 0.5))
                 ax.set_title(
                     f"{axis_label}: {station:.2f} m  |  Datum: {datum:.2f} m  |  Cut Area: {area:.3f} m²",
                     fontsize=9.5, fontweight='bold'
@@ -113,6 +114,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
     doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
     doc.layers.add("SECTION_TABLE", color=8)       # Gray
     doc.layers.add("SECTION_OUTER_BOX", color=7)   # White Outer Frame
+    doc.layers.add("VERTICAL_SCALE", color=8)      # Gray Axis & Ticks
     doc.layers.add("TEXT_LABELS", color=2)         # Yellow
     doc.layers.add("LEVEL_VALUES", color=7)        # White
 
@@ -146,11 +148,11 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections with Level Table + Outer Frame Box
+    # 3. 2D Cross-Sections with Level Table + Left 0.5m Vertical RL Scale + Outer Frame Box
     base_x_start = ogl_df['E'].max() + 30.0
     base_y_start = ogl_df['N'].max()
     cols = 2
-    x_spacing = 62.0
+    x_spacing = 64.0
     y_spacing = 36.0
 
     for idx, sec in enumerate(sections_list):
@@ -163,6 +165,7 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         max_rl = max(np.nanmax(ogl_arr), np.nanmax(cut_arr))
         min_rl = min(np.nanmin(ogl_arr), np.nanmin(cut_arr))
         datum = np.floor(min_rl - 1.0)
+        top_scale_rl = np.ceil(max_rl * 2.0) / 2.0  # 0.5m के गुणांक तक ऊपर ले जाएं
 
         # Profile Polylines + Left/Right Vertical Cut Walls
         o_pts = [(bx + d, by + (z - datum)) for d, z in zip(dist_arr, ogl_arr)]
@@ -171,6 +174,22 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_lwpolyline(c_pts, dxfattribs={'layer': 'AFTER_CUT_3D_TIN'})
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
+
+        # --- Left Side Vertical Elevation Scale at 0.5m Interval ---
+        axis_x = bx - 0.65
+        y_axis_top = by + (top_scale_rl - datum)
+        msp.add_line((axis_x, by), (axis_x, y_axis_top), dxfattribs={'layer': 'VERTICAL_SCALE'})
+
+        rl_ticks = np.arange(datum, top_scale_rl + 0.01, 0.5)
+        for rl_val in rl_ticks:
+            y_pos = by + (rl_val - datum)
+            # Tick mark
+            msp.add_line((axis_x - 0.25, y_pos), (axis_x, y_pos), dxfattribs={'layer': 'VERTICAL_SCALE'})
+            # RL Label text (e.g., 94.50, 95.00, 95.50...)
+            msp.add_text(
+                f"{rl_val:.2f}",
+                dxfattribs={'height': 0.22, 'layer': 'LEVEL_VALUES'}
+            ).set_placement((axis_x - 0.35, y_pos), align=TextEntityAlignment.MIDDLE_RIGHT)
 
         # 4-Row Level Band Table
         label_col_w = 3.8
@@ -230,11 +249,10 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
 
         box_x1 = x_left - pad_x
         box_x2 = x_right + pad_x
-        box_y_top = by + (max_rl - datum) + pad_top
+        box_y_top = y_axis_top + pad_top
         box_y_title_div = table_bottom - 0.4
         box_y_bot = box_y_title_div - title_strip_h
 
-        # Closed Outer Frame Polyline
         outer_pts = [
             (box_x1, box_y_bot),
             (box_x2, box_y_bot),
@@ -242,11 +260,8 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             (box_x1, box_y_top)
         ]
         msp.add_lwpolyline(outer_pts, close=True, dxfattribs={'layer': 'SECTION_OUTER_BOX'})
-
-        # Title Divider Line
         msp.add_line((box_x1, box_y_title_div), (box_x2, box_y_title_div), dxfattribs={'layer': 'SECTION_OUTER_BOX'})
 
-        # Centered Title Text inside Footer Strip
         title_y_mid = (box_y_title_div + box_y_bot) / 2.0
         title_x_mid = (box_x1 + box_x2) / 2.0
         msp.add_text(
