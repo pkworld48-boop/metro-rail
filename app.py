@@ -8,6 +8,8 @@ from scipy.interpolate import LinearNDInterpolator
 from shapely.geometry import MultiPoint, LineString
 import ezdxf
 from ezdxf.enums import TextEntityAlignment
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 import io
 
 st.set_page_config(
@@ -41,6 +43,172 @@ def get_grid_offsets(width, grid_step):
     else:
         offs[-1] = width
     return np.array(offs)
+
+def generate_formatted_excel(sec_df, sections_list, company_name, project_name, axis_lbl, toe_offset, total_area, avg_depth, final_vol, grid_step):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as writer:
+        wb = writer.book
+        ws = wb.create_sheet(title="Quantity_Sheet", index=0)
+        if "Sheet" in wb.sheetnames:
+            del wb["Sheet"]
+
+        # Styles
+        title_font = Font(name="Calibri", size=15, bold=True, color="FFFFFF")
+        sub_font = Font(name="Calibri", size=11, bold=True, color="1B365D")
+        meta_font = Font(name="Calibri", size=10, bold=False, color="222222")
+        hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        data_font = Font(name="Calibri", size=10, color="000000")
+        tot_font = Font(name="Calibri", size=11, bold=True, color="1B365D")
+
+        navy_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+        sub_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+        tot_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+        zebra_fill = PatternFill(start_color="F9FAFC", end_color="F9FAFC", fill_type="solid")
+
+        thin_side = Side(style='thin', color='888888')
+        thick_bottom = Side(style='double', color='1B365D')
+        grid_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+        tot_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thick_bottom)
+
+        # 1. Company & Project Header Block
+        ws.merge_cells("A1:H1")
+        ws["A1"] = company_name.upper()
+        ws["A1"].font = title_font
+        ws["A1"].fill = navy_fill
+        ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 28
+
+        ws.merge_cells("A2:H2")
+        ws["A2"] = f"EARTHWORK EXCAVATION QUANTITY SHEET — {project_name}"
+        ws["A2"].font = sub_font
+        ws["A2"].fill = sub_fill
+        ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[2].height = 22
+
+        ws.merge_cells("A3:D3")
+        ws["A3"] = f"Section Direction: Along {axis_lbl} | Interval: {grid_step:.2f} m"
+        ws["A3"].font = meta_font
+        ws.merge_cells("E3:H3")
+        ws["E3"] = f"Cut Type: Vertical Cut (Toe = {toe_offset:.2f} m) | Plan Area: {total_area:,.2f} m²"
+        ws["E3"].font = meta_font
+        ws["E3"].alignment = Alignment(horizontal="right")
+        ws.row_dimensions[3].height = 19
+
+        # 2. Table Headers (Row 5)
+        headers = [
+            "S. No.",
+            f"{axis_lbl} Station (m)",
+            "Section Width (m)",
+            "Cut Area (m²)",
+            "Mean Area (m²)",
+            "Interval / Length (m)",
+            "Excavated Qty (m³)",
+            "Cumulative Qty (m³)"
+        ]
+        hdr_row = 5
+        ws.row_dimensions[hdr_row].height = 26
+        for col_idx, h_text in enumerate(headers, start=1):
+            cell = ws.cell(row=hdr_row, column=col_idx, value=h_text)
+            cell.font = hdr_font
+            cell.fill = navy_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = grid_border
+
+        # 3. Section-Wise Data Rows
+        curr_row = hdr_row + 1
+        for idx, r in sec_df.iterrows():
+            ws.row_dimensions[curr_row].height = 20
+            row_vals = [
+                int(r["S. No."]),
+                float(r[f"{axis_lbl} Station (m)"]),
+                float(r["Section Width (m)"]),
+                float(r["Cut Area (m²)"]),
+                float(r["Mean Area (m²)"]),
+                float(r["Interval (m)"]),
+                float(r["Section Volume (m³)"]),
+                float(r["Cumulative Volume (m³)"])
+            ]
+            for col_idx, val in enumerate(row_vals, start=1):
+                c = ws.cell(row=curr_row, column=col_idx, value=val)
+                c.font = data_font
+                c.border = grid_border
+                if idx % 2 == 1:
+                    c.fill = zebra_fill
+                if col_idx == 1:
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                    c.number_format = "0"
+                elif col_idx in [2, 3, 6]:
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "0.00"
+                else:
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0.000"
+            curr_row += 1
+
+        # 4. Grand Total Row
+        ws.row_dimensions[curr_row].height = 24
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=5)
+        tot_lbl_cell = ws.cell(row=curr_row, column=1, value="GRAND TOTAL EXCAVATION QUANTITY")
+        tot_lbl_cell.font = tot_font
+        tot_lbl_cell.fill = tot_fill
+        tot_lbl_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        for c_i in range(1, 9):
+            ws.cell(row=curr_row, column=c_i).fill = tot_fill
+            ws.cell(row=curr_row, column=c_i).border = tot_border
+
+        tot_len_cell = ws.cell(row=curr_row, column=6, value=round(float(sec_df["Interval (m)"].sum()), 2))
+        tot_len_cell.font = tot_font
+        tot_len_cell.number_format = "0.00"
+        tot_len_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        tot_vol_cell = ws.cell(row=curr_row, column=7, value=round(float(final_vol), 3))
+        tot_vol_cell.font = tot_font
+        tot_vol_cell.number_format = "#,##0.000"
+        tot_vol_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        cum_end_cell = ws.cell(row=curr_row, column=8, value=round(float(final_vol), 3))
+        cum_end_cell.font = tot_font
+        cum_end_cell.number_format = "#,##0.000"
+        cum_end_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        # 5. Summary & Sign-Off Footer
+        sign_row = curr_row + 3
+        ws.row_dimensions[sign_row].height = 20
+        ws.cell(row=sign_row, column=1, value="Prepared By (Surveyor)").font = sub_font
+        ws.cell(row=sign_row, column=4, value=f"Checked By ({company_name})").font = sub_font
+        ws.cell(row=sign_row, column=7, value="Approved By (Client / PMC)").font = sub_font
+
+        # Auto Column Widths
+        col_widths = [9, 18, 18, 16, 16, 20, 20, 22]
+        for i, w in enumerate(col_widths, start=1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
+        # 6. Second Sheet: Section-Wise Grid Levels (OGL, Cut RL, Depth)
+        lvl_rows = []
+        for sec in sections_list:
+            st_val = sec['station']
+            width = sec['dist'][-1]
+            g_offs = get_grid_offsets(width, grid_step)
+            g_ogl = np.interp(g_offs, sec['dist'], sec['ogl'])
+            g_cut = np.interp(g_offs, sec['dist'], sec['cut'])
+            for d_v, o_v, c_v in zip(g_offs, g_ogl, g_cut):
+                lvl_rows.append({
+                    f"{axis_lbl} Station (m)": round(st_val, 2),
+                    "Offset / Dist (m)": round(float(d_v), 2),
+                    "OGL RL (m)": round(float(o_v), 3),
+                    "After-Cut RL (m)": round(float(c_v), 3),
+                    "Cut Depth (m)": round(float(max(o_v - c_v, 0.0)), 3)
+                })
+        if lvl_rows:
+            lvl_df = pd.DataFrame(lvl_rows)
+            lvl_df.to_excel(writer, index=False, sheet_name="Section_Grid_Levels")
+            ws2 = writer.sheets["Section_Grid_Levels"]
+            for col_i in range(1, 6):
+                ws2.column_dimensions[get_column_letter(col_i)].width = 20
+
+    buf.seek(0)
+    return buf.getvalue()
 
 def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe_offset, grid_step):
     buf = io.BytesIO()
@@ -76,11 +244,9 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 datum = np.floor(min_rl - 1.0)
                 top_tick = np.ceil(max_rl * 2.0) / 2.0
 
-                # बाएं और दाएं किनारे पर 90° खड़ी दीवार
                 ax.plot([dist_arr[0], dist_arr[0]], [ogl_arr[0], cut_arr[0]], 'b-', linewidth=1.6)
                 ax.plot([dist_arr[-1], dist_arr[-1]], [ogl_arr[-1], cut_arr[-1]], 'b-', linewidth=1.6)
 
-                # स्मूथ प्रोफाइल लाइन + केवल 5m ग्रिड पॉइंट्स पर मार्कर डॉट्स
                 ax.plot(dist_arr, ogl_arr, 'r-', linewidth=1.4)
                 ax.plot(grid_offs, grid_ogl, 'ro', markersize=4.5, label='OGL (Pre-Work)')
 
@@ -93,7 +259,6 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                     label=f'Excavated Area: {area:.2f} m²'
                 )
 
-                # ऊपर और दाईं ओर की काली बॉर्डर लाइन हटाएं ताकि लाल OGL लाइन बिल्कुल खुली दिखे
                 ax.spines['top'].set_visible(False)
                 ax.spines['right'].set_visible(False)
 
@@ -107,7 +272,6 @@ def generate_grid_pdf(sections_list, company_name, project_name, axis_label, toe
                 ax.grid(True, linestyle=':', alpha=0.5)
                 ax.legend(loc='upper right', fontsize=8, ncol=3, framealpha=0.9)
 
-                # नीचे Level Table में सिर्फ़ 5m ग्रिड ऑफसेट्स (0.0, 5.0, 10.0, 15.0)
                 d_lbl = [f"{d:.2f}" for d in grid_offs]
                 o_lbl = [f"{z:.2f}" for z in grid_ogl]
                 c_lbl = [f"{z:.2f}" for z in grid_cut]
@@ -133,16 +297,15 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
     doc = ezdxf.new(dxfversion='R2010')
     msp = doc.modelspace()
 
-    doc.layers.add("OGL_3D_TIN", color=1)          # Red
-    doc.layers.add("AFTER_CUT_3D_TIN", color=3)    # Green
-    doc.layers.add("VERTICAL_WALL_3D", color=4)    # Cyan
-    doc.layers.add("SECTION_TABLE", color=8)       # Gray
-    doc.layers.add("SECTION_OUTER_BOX", color=7)   # White Outer Frame
-    doc.layers.add("VERTICAL_SCALE", color=8)      # Gray Axis & Ticks
-    doc.layers.add("TEXT_LABELS", color=2)         # Yellow
-    doc.layers.add("LEVEL_VALUES", color=7)        # White
+    doc.layers.add("OGL_3D_TIN", color=1)
+    doc.layers.add("AFTER_CUT_3D_TIN", color=3)
+    doc.layers.add("VERTICAL_WALL_3D", color=4)
+    doc.layers.add("SECTION_TABLE", color=8)
+    doc.layers.add("SECTION_OUTER_BOX", color=7)
+    doc.layers.add("VERTICAL_SCALE", color=8)
+    doc.layers.add("TEXT_LABELS", color=2)
+    doc.layers.add("LEVEL_VALUES", color=7)
 
-    # 1. 3D Surfaces
     pts_o = ogl_df[['E', 'N', 'Z']].values
     for s in tri_ogl.simplices:
         msp.add_3dface(
@@ -157,7 +320,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
             dxfattribs={'layer': 'AFTER_CUT_3D_TIN'}
         )
 
-    # 2. Outer Vertical Walls
     interp_ogl = LinearNDInterpolator(tri_ogl, ogl_df['Z'].values)
     interp_cut = LinearNDInterpolator(tri_cut, cut_df['Z'].values)
     coords = list(pit_poly.exterior.coords)
@@ -172,7 +334,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'layer': 'VERTICAL_WALL_3D'}
             )
 
-    # 3. 2D Cross-Sections with Level Table + Left 0.5m Vertical RL Scale + Outer Frame Box
     base_x_start = ogl_df['E'].max() + 30.0
     base_y_start = ogl_df['N'].max()
     cols = 2
@@ -198,7 +359,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
         msp.add_line(o_pts[0], c_pts[0], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
         msp.add_line(o_pts[-1], c_pts[-1], dxfattribs={'layer': 'VERTICAL_WALL_3D'})
 
-        # Left Side Vertical Elevation Scale at 0.5m Interval
         axis_x = bx - 0.65
         y_axis_top = by + (top_scale_rl - datum)
         msp.add_line((axis_x, by), (axis_x, y_axis_top), dxfattribs={'layer': 'VERTICAL_SCALE'})
@@ -212,7 +372,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                 dxfattribs={'height': 0.22, 'layer': 'LEVEL_VALUES'}
             ).set_placement((axis_x - 0.35, y_pos), align=TextEntityAlignment.MIDDLE_RIGHT)
 
-        # 4-Row Level Band Table
         label_col_w = 3.8
         row_h = 2.2
         num_rows = 4
@@ -258,7 +417,6 @@ def generate_grid_dxf(ogl_df, cut_df, pit_poly, tri_ogl, tri_cut, sections_list,
                     dxfattribs={'height': 0.26, 'rotation': 90, 'layer': 'LEVEL_VALUES'}
                 ).set_placement((txt_x, y_mid), align=TextEntityAlignment.MIDDLE_CENTER)
 
-        # Outer Frame Box & Footer Title Bar
         pad_x = 2.2
         pad_top = 2.2
         title_strip_h = 1.6
@@ -353,14 +511,12 @@ if ogl_file and cut_file:
                 depth = np.where(valid_mask, Z_top - Z_bot, 0.0)
                 cut_mask = depth > 0
 
-                cell_area = sub_step * sub_step
                 total_area = float(valid_poly.area)
-                tin_total_vol = float(np.sum(depth[cut_mask]) * cell_area)
-                avg_depth = (tin_total_vol / total_area) if total_area > 0 else 0.0
 
                 sections_list = []
                 sec_rows = []
                 prev_st, prev_area = None, 0.0
+                cum_vol = 0.0
 
                 if "Northing" in slice_direction:
                     start_edge, end_edge = min_y, max_y
@@ -373,7 +529,7 @@ if ogl_file and cut_file:
                 if len(stations) == 0 or abs(stations[-1] - end_edge) > 0.05:
                     stations.append(end_edge)
 
-                for st_val in stations:
+                for idx_s, st_val in enumerate(stations, start=1):
                     query_val = st_val
                     if abs(st_val - start_edge) < 1e-6:
                         query_val = start_edge + 1e-4
@@ -413,54 +569,58 @@ if ogl_file and cut_file:
                     diff_clean = np.maximum(o_clean - c_clean, 0.0)
                     sec_area = float(np.trapezoid(diff_clean, d_clean))
 
-                    interval = (st_val - prev_st) if prev_st is not None else 0.0
-                    sec_vol = ((prev_area + sec_area) / 2.0) * interval if prev_st is not None else 0.0
+                    if prev_st is not None:
+                        interval = st_val - prev_st
+                        mean_area = (prev_area + sec_area) / 2.0
+                        sec_vol = mean_area * interval
+                    else:
+                        interval = 0.0
+                        mean_area = 0.0
+                        sec_vol = 0.0
+
+                    cum_vol += sec_vol
 
                     sections_list.append({
                         'station': round(float(st_val), 2), 'dist': d_clean,
                         'ogl': o_clean, 'cut': c_clean, 'area': sec_area
                     })
                     sec_rows.append({
+                        "S. No.": idx_s,
                         f"{axis_lbl} Station (m)": round(float(st_val), 2),
                         "Section Width (m)": round(float(d_clean[-1]), 2),
-                        "Interval (m)": round(float(interval), 2),
                         "Cut Area (m²)": round(sec_area, 3),
-                        "Section Volume (m³)": round(sec_vol, 3)
+                        "Mean Area (m²)": round(mean_area, 3),
+                        "Interval (m)": round(float(interval), 2),
+                        "Section Volume (m³)": round(sec_vol, 3),
+                        "Cumulative Volume (m³)": round(cum_vol, 3)
                     })
                     prev_st, prev_area = float(st_val), sec_area
 
                 sec_df = pd.DataFrame(sec_rows)
-                sec_total_vol = sec_df["Section Volume (m³)"].sum() if not sec_df.empty else 0.0
+                final_vol = float(sec_df["Section Volume (m³)"].sum()) if not sec_df.empty else 0.0
+                avg_depth = (final_vol / total_area) if total_area > 0 else 0.0
 
-                k1, k2, k3, k4 = st.columns(4)
+                # --- Single Clean KPI Row (3 Cards Only) ---
+                k1, k2, k3 = st.columns(3)
                 k1.metric("Excavated Plan Area", f"{total_area:,.2f} m²")
                 k2.metric("Average Cut Depth", f"{avg_depth:,.3f} m")
-                k3.metric("3D TIN Surface Volume", f"{tin_total_vol:,.3f} m³")
-                k4.metric("5m Cross-Section Volume", f"{sec_total_vol:,.3f} m³")
+                k3.metric("Total Excavated Volume", f"{final_vol:,.3f} m³")
 
                 st.subheader("📥 One-Click Engineering Exports")
                 d1, d2, d3 = st.columns(3)
 
                 with d1:
-                    excel_buf = io.BytesIO()
-                    with pd.ExcelWriter(excel_buf, engine='openpyxl') as writer:
-                        summary_sheet = pd.DataFrame([{
-                            "Project": project_name,
-                            "Cut Type": "Vertical Cut (Toe=0.0m)" if toe_offset == 0 else f"Toe={toe_offset}m",
-                            "Plan Area (m²)": round(total_area, 3),
-                            "Avg Depth (m)": round(avg_depth, 3),
-                            "3D TIN Volume (m³)": round(tin_total_vol, 3),
-                            "5m Section Volume (m³)": round(sec_total_vol, 3)
-                        }])
-                        summary_sheet.to_excel(writer, index=False, sheet_name='Summary_Report')
-                        if not sec_df.empty:
-                            sec_df.to_excel(writer, index=False, sheet_name='5m_Cross_Sections_Qty')
-                    st.download_button(
-                        "📊 Download Billing Excel (.XLSX)", excel_buf.getvalue(),
-                        f"{project_name.replace(' ', '_')}_Qty.xlsx",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True
-                    )
+                    if not sec_df.empty:
+                        excel_bytes = generate_formatted_excel(
+                            sec_df, sections_list, company_name, project_name,
+                            axis_lbl, toe_offset, total_area, avg_depth, final_vol, section_interval
+                        )
+                        st.download_button(
+                            "📊 Download Billing Qty Sheet (.XLSX)", excel_bytes,
+                            f"{project_name.replace(' ', '_')}_Qty_Sheet.xlsx",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True
+                        )
 
                 with d2:
                     if sections_list:
@@ -479,10 +639,22 @@ if ogl_file and cut_file:
                         "application/dxf", use_container_width=True
                     )
 
-                tab1, tab2, tab3 = st.tabs(["📊 5m Cross-Section Qty Table", "🗺️ 5m Grid Plan & Depth Map", "📈 Cross-Section Viewer"])
+                tab1, tab2, tab3 = st.tabs(["📊 Section-Wise Quantity Sheet", "🗺️ 5m Grid Plan & Depth Map", "📈 Cross-Section Viewer"])
 
                 with tab1:
-                    st.dataframe(sec_df, use_container_width=True)
+                    if not sec_df.empty:
+                        # स्क्रीन पर भी नीचे TOTAL रो के साथ दिखाएं
+                        tot_display = pd.DataFrame([{
+                            "S. No.": "TOTAL",
+                            f"{axis_lbl} Station (m)": "-",
+                            "Section Width (m)": "-",
+                            "Cut Area (m²)": "-",
+                            "Mean Area (m²)": "-",
+                            "Interval (m)": round(float(sec_df["Interval (m)"].sum()), 2),
+                            "Section Volume (m³)": round(final_vol, 3),
+                            "Cumulative Volume (m³)": round(final_vol, 3)
+                        }])
+                        st.dataframe(pd.concat([sec_df, tot_display], ignore_index=True), use_container_width=True, hide_index=True)
 
                 with tab2:
                     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2))
@@ -500,7 +672,7 @@ if ogl_file and cut_file:
                     masked_d = np.ma.masked_where(~cut_mask, depth)
                     cf = ax2.pcolormesh(GX, GY, masked_d, cmap='YlOrRd', shading='auto')
                     plt.colorbar(cf, ax=ax2, label="Cut Depth (m)")
-                    ax2.set_title(f"Excavation Depth Heatmap (TIN Vol: {tin_total_vol:.2f} m³)")
+                    ax2.set_title(f"Excavation Depth Heatmap (Total Vol: {final_vol:.2f} m³)")
                     ax2.set_xlabel("Easting (m)")
                     ax2.set_ylabel("Northing (m)")
                     ax2.set_aspect('equal')
